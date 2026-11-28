@@ -1,5 +1,7 @@
 import * as cfg from './firebase-config.js';
 import { RECIPES, SUBS, OFF_PLAN, SNACKS } from './recipes.js';
+import { BUILDS } from './builds.js';
+const BUILD = Object.fromEntries(BUILDS.map((b) => [b.id, b]));
 
 /* ------------------------------------------------------------------ *
  *  Prep Pal: a daily calorie target turned into breakfast, lunch and
@@ -51,7 +53,7 @@ function freshState() {
   return {
     v: 1, setup: false, updatedAt: 0,
     target: 2500, on: { b: true, l: true, d: true }, split: { ...SPLIT },
-    regulars: [], dislikes: {}, blocked: {}, subs: {}, favs: {}, custom: {},
+    regulars: [], dislikes: {}, blocked: {}, subs: {}, favs: {}, custom: {}, addins: {},
     days: {}, shop: {}, shopFor: '',
     help: { tour: false, hide: false, did: {} },
   };
@@ -84,17 +86,89 @@ function save(silent) {
   if (!silent) render();
 }
 function day(k) {
-  S.days[k] ||= { plan: {}, mult: {}, multUser: {}, eaten: {}, rep: {}, extras: [], skip: {} };
+  S.days[k] ||= { plan: {}, mult: {}, multUser: {}, eaten: {}, rep: {}, extras: [], skip: {}, combo: {}, comboUser: {} };
   const d = S.days[k];
-  d.plan ||= {}; d.mult ||= {}; d.multUser ||= {}; d.eaten ||= {}; d.rep ||= {}; d.extras ||= []; d.skip ||= {};
+  d.plan ||= {}; d.mult ||= {}; d.multUser ||= {}; d.eaten ||= {}; d.rep ||= {}; d.extras ||= []; d.skip ||= {}; d.combo ||= {}; d.comboUser ||= {};
   return d;
 }
 const peek = (k) => S.days[k] || null;
 
 /* ---------------- recipes, with this person's swaps ---------------- */
 let _em = null, _emGen = -1;
-function baseRecipes() { return RECIPES.concat(Object.values(S.custom || {})); }
+function baseRecipes() {
+  const builds = BUILDS.map((b) => ({ id: b.id, s: b.slots[0], slots: b.slots, name: b.name, mins: b.mins, build: b.id, defaults: b.defaults }));
+  return RECIPES.concat(builds, Object.values(S.custom || {}));
+}
+const fits = (r, s) => (r.slots || [r.s]).includes(s);
+
+/* ---------------- build-your-own meals ---------------- */
+let _bd = {}, _bdGen = -1;
+/** A base with this person's own add-ins merged in and foods they don't like left out */
+function buildDef(r) {
+  if (_bdGen !== gen) { _bd = {}; _bdGen = gen; }
+  const id = r.build; if (_bd[id]) return _bd[id];
+  const b = BUILD[id]; if (!b) return null;
+  const mine = S.addins?.[id] || [];
+  const groups = b.groups.map((g) => ({ ...g, opts: g.opts.filter((o) => !S.dislikes[o.name.toLowerCase()]).concat(mine.filter((x) => x.g === g.id).map((x) => ({ ...x, mine: true }))) }));
+  return (_bd[id] = { ...b, groups, opt: Object.fromEntries(groups.flatMap((g) => g.opts.map((o) => [o.id, { o, g }]))) });
+}
+function comboTot(def, combo) {
+  const t = { kcal: 0, p: 0, c: 0, f: 0 };
+  for (const [id, q] of Object.entries(combo || {})) { const x = def.opt[id]; if (!x || !q) continue; t.kcal += x.o.kcal * q; t.p += x.o.p * q; t.c += x.o.c * q; t.f += x.o.f * q; }
+  return t;
+}
+const groupSteps = (g, c) => g.opts.reduce((a, o) => a + (c[o.id] || 0), 0);
+/** Top a combo up (or trim it down) towards a calorie budget, favouring protein */
+function fitCombo(def, start, budget) {
+  const c = {}; for (const [id, q] of Object.entries(start || {})) if (def.opt[id] && q > 0) c[id] = q;
+  for (const g of def.groups) if (g.min && groupSteps(g, c) < g.min) { const o = g.opts.find((x) => c[x.id]) || g.opts[0]; if (o) c[o.id] = (c[o.id] || 0) + g.min - groupSteps(g, c); }
+  const all = Object.values(def.opt); const tot = () => comboTot(def, c).kcal;
+  for (let i = 0; i < 40; i++) {
+    const gap = budget - tot(); if (gap <= 35) break;
+    let best = null, bv = -1e9;
+    for (const { o, g } of all) {
+      const q = c[o.id] || 0;
+      if (!g.top || o.kcal <= 0 || q >= o.max || o.kcal > gap + 60) continue;
+      if (g.pick === 'one' && !q && groupSteps(g, c) > 0) continue;
+      if (!q && g.opts.filter((x) => c[x.id]).length >= (g.mix || 2)) continue;
+      // protein counts, but so does a balanced bowl: fill empty groups first, don't pile on one thing
+      const v = (o.p / o.kcal) * 3 + (groupSteps(g, c) ? 0 : 1.2) + (q ? 0.4 : groupSteps(g, c) ? -1.6 : 0) - (q >= Math.ceil(o.max * 0.75) ? 1 : 0) - Math.abs(gap - o.kcal) / 400;
+      if (v > bv) { bv = v; best = o; }
+    }
+    if (!best) break; c[best.id] = (c[best.id] || 0) + 1;
+  }
+  for (let i = 0; i < 60; i++) {
+    const over = tot() - budget; if (over <= 40) break;
+    let best = null, bv = 1e9;
+    for (const { o, g } of all) {
+      const q = c[o.id] || 0; if (!q || o.kcal <= 0) continue;
+      if (g.min && groupSteps(g, c) - 1 < g.min) continue;
+      const v = (o.p / o.kcal) * 10;
+      if (v < bv) { bv = v; best = o; }
+    }
+    if (!best) break; if (!--c[best.id]) delete c[best.id];
+  }
+  return c;
+}
+let _fit = {}, _fitGen = -1;
+function fitFor(r, budget) {
+  if (_fitGen !== gen) { _fit = {}; _fitGen = gen; }
+  const key = r.id + '|' + Math.round(budget / 10);
+  return _fit[key] ||= fitCombo(buildDef(r), r.defaults, budget);
+}
+function comboItems(def, combo) {
+  return Object.entries(combo || {}).filter(([id, q]) => def.opt[id] && q > 0).map(([id, q]) => ({ ...def.opt[id].o, q }));
+}
+function comboSummary(def, combo) {
+  const items = comboItems(def, combo);
+  return items.map((x) => x.name.replace(/ \(cooked\)$/, '') + (x.unit === 'g' || x.unit === 'ml' ? ' ' + qtyLabel(x.amt * x.q, x.unit, 1) : x.q > 1 ? ` ×${x.q}` : '')).join(' · ') || 'Nothing added yet';
+}
 function eff(r) {
+  if (r.build) {
+    const def = buildDef(r); if (!def) return { ...r, kcal: 0, p: 0, c: 0, f: 0, ing: [], excluded: true };
+    const t = comboTot(def, fitCombo(def, r.defaults, comboTot(def, r.defaults).kcal));
+    return { ...r, isBuild: true, kcal: Math.round(t.kcal), p: Math.round(t.p), c: Math.round(t.c), f: Math.round(t.f), ing: [], excluded: !!S.blocked[r.id] };
+  }
   let kcal = r.kcal, p = r.p || 0, c = r.c || 0, f = r.f || 0, out = false;
   const ing = (r.ing || []).map(([q, u, nm, cat]) => {
     const key = r.id + '|' + nm; let choice = S.subs[key]; let auto = false;
@@ -111,7 +185,7 @@ function effMap() {
   _emGen = gen; return _em;
 }
 const R = (id) => effMap()[id];
-const usable = (s) => Object.values(effMap()).filter((r) => r.s === s && !r.excluded);
+const usable = (s) => Object.values(effMap()).filter((r) => fits(r, s) && !r.excluded);
 
 /* ---------------- history and variety ---------------- */
 let _hist = null, _histGen = -1;
@@ -158,7 +232,7 @@ function plannedNear(id, k, slot) {
   return n;
 }
 function score(r, s, k) {
-  const raw = baseBudget(s, k) / r.kcal;
+  const raw = r.isBuild ? 1 : baseBudget(s, k) / r.kcal;
   let v = raw < 0.55 || raw > 2.4 ? -4 : -Math.abs(Math.log(raw)) * 1.2;
   const { last, n14 } = stats(r.id, k, s);
   if (last != null && last <= 2) v -= 5;
@@ -166,6 +240,7 @@ function score(r, s, k) {
   if (last == null || last >= 21) v += 0.8;
   v -= plannedNear(r.id, k, s) * (r.batch ? 0.6 : 2.5);
   if (S.favs[r.id]) v += 0.7;
+  if (r.isBuild) v -= 0.6;   // a little less often than full recipes
   return v;
 }
 function pick(s, k, avoid = []) {
@@ -183,7 +258,7 @@ function ensurePlans() {
     for (const s of SLOTS) {
       if (!S.on[s] || d.rep[s] || d.eaten[s]) continue;
       const cur = d.plan[s] && R(d.plan[s]);
-      if (!cur || cur.excluded) { d.plan[s] = pick(s, k); delete d.mult[s]; delete d.multUser[s]; changed = true; gen++; }
+      if (!cur || cur.excluded || !fits(cur, s)) { d.plan[s] = pick(s, k); delete d.mult[s]; delete d.multUser[s]; delete d.combo[s]; delete d.comboUser[s]; changed = true; gen++; }
     }
   }
   return changed;
@@ -207,7 +282,7 @@ function budgets(k) {
   for (const s of SLOTS) {
     if (!S.on[s]) { off += splitOf(s); continue; }
     if (d.rep?.[s]) used += d.rep[s].kcal;
-    else if (d.eaten?.[s] && d.plan?.[s] && R(d.plan[s])) { const r = R(d.plan[s]); used += r.kcal * (d.mult?.[s] ?? autoMult(r, baseBudget(s, k))); }
+    else if (d.eaten?.[s] && d.plan?.[s] && R(d.plan[s])) { const r = R(d.plan[s]); used += r.isBuild ? comboTot(buildDef(r), d.combo?.[s] || fitFor(r, baseBudget(s, k))).kcal : r.kcal * (d.mult?.[s] ?? autoMult(r, baseBudget(s, k))); }
     else open.push(s);
   }
   const avail = S.target * (tot - off) / tot - used;
@@ -217,13 +292,17 @@ function budgets(k) {
   _bc[k] = B; return B;
 }
 function multFor(k, s) {
-  const d = peek(k); const r = R(d?.plan?.[s]); if (!r) return 1;
+  const d = peek(k); const r = R(d?.plan?.[s]); if (!r || r.isBuild) return 1;
   return d.mult?.[s] ?? autoMult(r, budgets(k)[s]);
 }
 function mealInfo(k, s) {
   const d = peek(k); if (!d) return null;
   if (d.rep[s]) return { rep: d.rep[s], kcal: d.rep[s].kcal, p: 0, done: true };
   const r = R(d.plan[s]); if (!r) return null;
+  if (r.isBuild) {
+    const def = buildDef(r); const combo = d.combo?.[s] || fitFor(r, budgets(k)[s]); const t = comboTot(def, combo);
+    return { r, m: 1, combo, def, build: true, user: !!d.comboUser?.[s], kcal: Math.round(t.kcal), p: Math.round(t.p), c: Math.round(t.c), f: Math.round(t.f), done: !!d.eaten[s] };
+  }
   const m = multFor(k, s);
   return { r, m, kcal: Math.round(r.kcal * m), p: Math.round(r.p * m), c: Math.round(r.c * m), f: Math.round(r.f * m), done: !!d.eaten[s] };
 }
@@ -271,14 +350,20 @@ const A = {
   eat(el) {
     const { k, s } = el.dataset; const d = day(k); const m = multFor(k, s);
     d.eaten[s] = !d.eaten[s];
-    if (d.eaten[s]) { d.mult[s] = m; } else if (!d.multUser[s]) delete d.mult[s];
-    const mi = mealInfo(k, s);
-    if (ui.sheet?.type === 'recipe') ui.sheet = null;
+    const before = mealInfo(k, s);
+    if (d.eaten[s]) { d.mult[s] = m; if (before?.build) d.combo[s] = before.combo; } else { if (!d.multUser[s]) delete d.mult[s]; if (!d.comboUser[s]) delete d.combo[s]; }
+    gen++; const mi = mealInfo(k, s);
+    if (ui.sheet?.type === 'recipe' || ui.sheet?.type === 'build') ui.sheet = null;
     save();
     if (d.eaten[s]) { toast(`${SLOT[s]} logged · ${fmt(mi.kcal)} kcal`); checkComplete(k); }
   },
-  open(el) { ui.sheet = { type: 'recipe', rid: el.dataset.rid, k: el.dataset.k || null, s: el.dataset.s || null, m: 1, addOff: ui.off }; render(); },
+  open(el) {
+    const r = R(el.dataset.rid);
+    if (r?.isBuild) { const k = el.dataset.k || null; ui.sheet = { type: 'build', rid: r.id, k, s: el.dataset.s || null, addOff: ui.off, combo: k ? null : fitFor(r, baseBudget(r.s, todayKey())) }; return render(); }
+    ui.sheet = { type: 'recipe', rid: el.dataset.rid, k: el.dataset.k || null, s: el.dataset.s || null, m: 1, addOff: ui.off }; render();
+  },
   change(el) { ui.sheet = { type: 'change', k: el.dataset.k, s: el.dataset.s, custom: 500, more: 6 }; render(); },
+  closeSaving() { ui.sheet.saving = false; render(); },
   closeSheet() { if (ui.sheet?.type === 'tour') return A.tourDone(); ui.sheet = null; render(); },
   portion(el) {
     const sh = ui.sheet; const step = Number(el.dataset.step);
@@ -303,10 +388,74 @@ const A = {
   undoRep(el) { const { k, s } = el.dataset; delete day(k).rep[s]; save(); },
   pickRecipe(el) {
     did('change'); const { k, s } = ui.sheet; const d = day(k);
-    d.plan[s] = el.dataset.rid; delete d.mult[s]; delete d.multUser[s]; delete d.eaten[s]; delete d.rep[s];
-    ui.sheet = null; save(); toast(`Swapped in ${R(el.dataset.rid).name}`);
+    d.plan[s] = el.dataset.rid; delete d.mult[s]; delete d.multUser[s]; delete d.eaten[s]; delete d.rep[s]; delete d.combo[s]; delete d.comboUser[s];
+    gen++; const r = R(el.dataset.rid);
+    if (r.isBuild) { ui.sheet = { type: 'build', rid: r.id, k, s }; save(); toast('Pre-filled to fit. Change anything you like'); return; }
+    ui.sheet = null; save(); toast(`Swapped in ${r.name}`);
   },
   moreOptions() { ui.sheet.more += 6; render(); },
+  bPick(el) {
+    const sh = ui.sheet; const { def, combo } = builderState(sh); const c = { ...combo }; const x = def.opt[el.dataset.o]; if (!x) return;
+    const { o, g } = x; const q = c[o.id] || 0;
+    if (g.pick === 'one') {
+      if (q) { if (g.min) return toast(`Pick a different ${g.name.toLowerCase()} to swap it`); delete c[o.id]; }
+      else { const was = groupSteps(g, c); for (const y of g.opts) delete c[y.id]; c[o.id] = Math.min(o.max, Math.max(1, was, g.min || 0)); }
+    } else if (q) delete c[o.id]; else c[o.id] = 1;
+    setCombo(sh, c);
+  },
+  bQty(el) {
+    const sh = ui.sheet; const { def, combo } = builderState(sh); const c = { ...combo }; const x = def.opt[el.dataset.o]; if (!x) return;
+    const { o, g } = x; const step = Number(el.dataset.step); const q = (c[o.id] || 0) + step;
+    if (q > o.max) return toast(`That’s the most for ${o.name.toLowerCase()}`);
+    if (step < 0 && g.min && groupSteps(g, c) - 1 < g.min) return toast(`Needs at least ${g.min} of ${g.name.toLowerCase()}`);
+    if (q <= 0) delete c[o.id]; else c[o.id] = q;
+    setCombo(sh, c);
+  },
+  bTop() {
+    const sh = ui.sheet; const { def, combo, target } = builderState(sh);
+    const before = comboTot(def, combo).kcal; const c = fitCombo(def, combo, target); const after = comboTot(def, c).kcal;
+    setCombo(sh, c);
+    toast(Math.round(after) === Math.round(before) ? 'Already about right for this meal' : `${after > before ? 'Topped up' : 'Trimmed'} to ${fmt(after)} kcal`);
+  },
+  bScratch() { setCombo(ui.sheet, {}); toast('Cleared. Tap anything to add it'); },
+  bReset() {
+    const sh = ui.sheet;
+    if (sh.k && sh.s) { const d = day(sh.k); delete d.combo[sh.s]; delete d.comboUser[sh.s]; save(); }
+    else { sh.combo = fitFor(R(sh.rid), builderState(sh).target); sh.edited = false; render(); }
+    toast('Back to the suggested combo');
+  },
+  bSaveOpen() { ui.sheet.saving = true; render(); $sheet.querySelector('#usualName')?.focus(); },
+  bSave() {
+    const sh = ui.sheet; const { r, def, combo } = builderState(sh);
+    const name = ($sheet.querySelector('#usualName')?.value || '').trim();
+    if (!name) return toast('Give it a name, like “My usual granola”');
+    if (!Object.keys(combo).length) return toast('Add something first');
+    const slot = sh.s || r.s; const id = 'u-' + rid();
+    S.custom[id] = { id, s: slot, slots: [slot], name, build: def.id, defaults: { ...combo }, mins: def.mins, mine: true };
+    if (sh.k && sh.s) { const d = day(sh.k); d.plan[sh.s] = id; d.combo[sh.s] = { ...combo }; d.comboUser[sh.s] = true; }
+    sh.rid = id; sh.saving = false; save(); toast(`Saved. Find it in Recipes under Yours`);
+  },
+  bOwnOpen(el) { ui.sheet.addG = el.dataset.g; render(); $sheet.querySelector('#ownName')?.focus(); },
+  bOwn() {
+    const sh = ui.sheet; const { def, combo } = builderState(sh);
+    const name = ($sheet.querySelector('#ownName')?.value || '').trim(); const kcal = Number($sheet.querySelector('#ownKcal')?.value);
+    const p = Number($sheet.querySelector('#ownP')?.value) || 0;
+    if (!name) return toast('What’s it called?');
+    if (!(kcal >= 0)) return toast('Pop in roughly how many calories');
+    const id = 'my-' + rid();
+    (S.addins[def.id] ||= []).push({ id, g: sh.addG, name, amt: 1, unit: 'portion', kcal, p, c: 0, f: 0, cat: 'c', max: 4 });
+    gen++; sh.addG = null;
+    const c = { ...combo }; const grp = buildDef(R(sh.rid)).groups.find((x) => x.opts.some((y) => y.id === id));
+    if (grp?.pick === 'one') for (const y of grp.opts) delete c[y.id];
+    c[id] = 1; setCombo(sh, c); toast(`${name} added. It’ll be there next time too`);
+  },
+  bDelOwn(el) {
+    const sh = ui.sheet; const { def, combo } = builderState(sh); const id = el.dataset.o;
+    S.addins[def.id] = (S.addins[def.id] || []).filter((x) => x.id !== id);
+    const c = { ...combo }; delete c[id]; gen++; setCombo(sh, c);
+  },
+  bCancelOwn() { ui.sheet.addG = null; render(); },
+  bSlot(el) { ui.sheet.slot = el.dataset.s; render(); },
   fav(el) { const id = el.dataset.rid; S.favs[id] = !S.favs[id]; if (!S.favs[id]) delete S.favs[id]; save(); },
   block(el) {
     const id = el.dataset.rid; S.blocked[id] = true; ui.sheet = null;
@@ -330,10 +479,12 @@ const A = {
   openDislikes() { ui.sheet = { type: 'dislikes' }; render(); },
   addToPlan(el) {
     const sh = ui.sheet; const r = R(sh.rid); const k = addDays(todayKey(), sh.addOff || 0); const d = day(k);
-    if (!S.on[r.s]) S.on[r.s] = true;
-    d.plan[r.s] = r.id; delete d.mult[r.s]; delete d.multUser[r.s]; delete d.eaten[r.s]; delete d.rep[r.s];
+    const slot = sh.slot && fits(r, sh.slot) ? sh.slot : r.s;
+    if (!S.on[slot]) S.on[slot] = true;
+    d.plan[slot] = r.id; delete d.mult[slot]; delete d.multUser[slot]; delete d.eaten[slot]; delete d.rep[slot]; delete d.combo[slot]; delete d.comboUser[slot];
+    if (r.isBuild && sh.edited) { d.combo[slot] = sh.combo; d.comboUser[slot] = true; }
     ui.sheet = null; ui.tab = 'today'; ui.off = sh.addOff || 0; save(); scrollTo(0, 0);
-    toast(`Added to ${sh.addOff ? dow(k, 'long') + '’s' : 'today’s'} ${SLOT[r.s].toLowerCase()}`);
+    toast(`Added to ${sh.addOff ? dow(k, 'long') + '’s' : 'today’s'} ${SLOT[slot].toLowerCase()}`);
   },
   addOff(el) { ui.sheet.addOff = Number(el.dataset.off); render(); },
   extra(el) { ui.sheet = { type: 'extra', mode: el.dataset.mode || 'extra', k: addDays(todayKey(), ui.off) }; render(); },
@@ -460,6 +611,16 @@ function guideCard() {
     <div class="glist">${steps.map((x) => `<button class="gstep${x.done ? ' done' : ''}${x === next ? ' next' : ''}" ${x.done ? 'disabled' : `data-a="guideGo" data-g="${x.g}"`}><span class="gdot">${x.done ? I.check : ''}</span><span class="grow"><b>${esc(x.t)}</b>${x === next ? `<small>${esc(x.sub)}</small>` : ''}</span>${x.done ? '' : I.chev}</button>`).join('')}</div>
   </section>`;
 }
+function builderState(sh) {
+  const r = R(sh.rid); const def = buildDef(r);
+  if (sh.k && sh.s) { const mi = mealInfo(sh.k, sh.s); return { r, def, combo: mi?.combo || {}, target: budgets(sh.k)[sh.s], planned: true, mi }; }
+  const slot = sh.slot && fits(r, sh.slot) ? sh.slot : r.s;
+  return { r, def, combo: sh.combo || {}, target: baseBudget(slot, todayKey()), planned: false, slot };
+}
+function setCombo(sh, c) {
+  if (sh.k && sh.s) { const d = day(sh.k); d.combo[sh.s] = c; d.comboUser[sh.s] = true; did('change'); save(); }
+  else { sh.combo = c; sh.edited = true; render(); }
+}
 function setTarget(t) {
   S.target = clamp(Math.round(t / 10) * 10, 1000, 6000);
   for (let i = 0; i < 7; i++) { const d = peek(addDays(todayKey(), i)); if (d) for (const s of SLOTS) if (!d.eaten[s] && !d.multUser[s]) delete d.mult[s]; }
@@ -493,6 +654,7 @@ function shoppingFor(n) {
       if (!S.on[s] || d.eaten[s] || d.rep[s]) continue;
       const mi = mealInfo(k, s); if (!mi?.r) continue;
       if (mi.r.batch) { const b = (batch[mi.r.id] ||= { r: mi.r, n: 0, days: [] }); b.n++; b.days.push(i === 0 ? 'Today' : dow(k)); }
+      if (mi.build) { for (const x of comboItems(mi.def, mi.combo)) { if (!x.kcal || ['spray', 'pinch', 'portion'].includes(x.unit)) continue; const nm = x.name.replace(/ \(cooked\)$/, '').toLowerCase(); const key = nm + '|' + x.unit; const a = (agg[key] ||= { key, nm, u: x.unit, cat: x.cat || 'c', q: 0 }); a.q += x.amt * x.q; } continue; }
       for (const ig of mi.r.ing) { const key = ig.nm + '|' + ig.u; const a = (agg[key] ||= { key, nm: ig.nm, u: ig.u, cat: ig.cat || 'c', q: 0 }); a.q += ig.q * mi.m; }
     }
   }
@@ -569,6 +731,19 @@ function viewToday() {
       <button class="btn outline small" data-a="undoRep" data-k="${k}" data-s="${s}">Undo, back to the plan</button>
     </div>`;
     const n = nudge(mi.r.id, k, s);
+    if (mi.build) return `<div class="meal${mi.done ? ' done' : ''}">
+      <button class="meal-main" data-a="open" data-rid="${mi.r.id}" data-k="${k}" data-s="${s}">
+        <div class="row"><span class="slot">${SLOT[s].toUpperCase()}</span><span class="pill build">Build your own</span></div>
+        <div class="name">${esc(mi.r.name)}</div>
+        <div class="combo">${esc(comboSummary(mi.def, mi.combo))}</div>
+        <div class="meta"><span>${I.flame}${fmt(mi.kcal)} kcal</span><span>${mi.p}g protein</span><span>${I.clock}${mi.r.mins} min</span></div>
+        ${mi.done ? '' : chip(n)}
+      </button>
+      <div class="actions">
+        <button class="btn ${mi.done ? 'primary' : 'tonal'} grow" data-a="eat" data-k="${k}" data-s="${s}">${mi.done ? I.check + 'Eaten' : I.circle + 'Mark eaten'}</button>
+        ${mi.done ? '' : `<button class="btn outline" data-a="open" data-rid="${mi.r.id}" data-k="${k}" data-s="${s}">${I.sliders}Build</button><button class="btn outline icon" data-a="change" data-k="${k}" data-s="${s}" aria-label="Change">${I.swap}</button>`}
+      </div>
+    </div>`;
     return `<div class="meal${mi.done ? ' done' : ''}">
       <button class="meal-main" data-a="open" data-rid="${mi.r.id}" data-k="${k}" data-s="${s}">
         <div class="row"><span class="slot">${SLOT[s].toUpperCase()}</span>${mi.m !== 1 ? `<span class="pill">${multLabel(mi.m)} portion</span>` : ''}</div>
@@ -658,14 +833,14 @@ function libraryList() {
   const all = Object.values(effMap());
   const hidden = all.filter((r) => r.excluded).length;
   const list = all.filter((r) => !r.excluded)
-    .filter((r) => ui.filter === 'all' || (ui.filter === 'fav' ? S.favs[r.id] : ui.filter === 'mine' ? r.mine : r.s === ui.filter))
+    .filter((r) => ui.filter === 'all' || (ui.filter === 'fav' ? S.favs[r.id] : ui.filter === 'mine' ? r.mine : ui.filter === 'build' ? r.isBuild : fits(r, ui.filter)))
     .filter((r) => !q || r.name.toLowerCase().includes(q) || r.ing.some((i) => i.nm.toLowerCase().includes(q)))
     .sort((a, b) => SLOTS.indexOf(a.s) - SLOTS.indexOf(b.s) || a.name.localeCompare(b.name));
   const cards = list.map((r) => {
     const lh = lastHad(r.id);
     return `<div class="rcard"><button class="rmain" data-a="open" data-rid="${r.id}">
-      <span class="slot">${SLOT[r.s].toUpperCase()}${r.mine ? ' · YOURS' : ''}</span><b>${esc(r.name)}</b>
-      <small>${fmt(r.kcal)} kcal · ${r.p}g protein · ${r.mins} min${r.batch ? ' · Batch' : ''}</small>
+      <span class="slot">${(r.slots || [r.s]).map((x) => SLOT[x].toUpperCase()).join(' · ')}${r.isBuild ? ' · BUILD YOUR OWN' : ''}${r.mine ? ' · YOURS' : ''}</span><b>${esc(r.name)}</b>
+      <small>${r.isBuild ? `Pick what goes in · sized to fit · ${r.mins} min` : `${fmt(r.kcal)} kcal · ${r.p}g protein · ${r.mins} min${r.batch ? ' · Batch' : ''}`}</small>
       <small class="last ${lh.cls}">${esc(lh.t)}</small></button>
       <button class="star${S.favs[r.id] ? ' on' : ''}" data-a="fav" data-rid="${r.id}" aria-label="${S.favs[r.id] ? 'Remove from saved' : 'Save'}">${I.star}</button></div>`;
   }).join('');
@@ -677,7 +852,7 @@ function viewRecipes() {
   return `<div class="view">
     <div class="titlebar"><h1>Recipes</h1><span class="muted">${n} that suit you</span></div>
     <label class="search">${I.search}<span class="sr">Search recipes</span><input id="q" type="search" placeholder="Search chicken, oats, curry…" value="${esc(ui.q)}" autocomplete="off"></label>
-    <div class="filters">${[['all', 'All'], ['b', 'Breakfast'], ['l', 'Lunch'], ['d', 'Dinner'], ['fav', 'Saved'], ['mine', 'Yours']].map(([f, l]) => `<button class="${ui.filter === f ? 'on' : ''}" data-a="filter" data-f="${f}">${l}</button>`).join('')}</div>
+    <div class="filters">${[['all', 'All'], ['build', 'Build your own'], ['b', 'Breakfast'], ['l', 'Lunch'], ['d', 'Dinner'], ['fav', 'Saved'], ['mine', 'Yours']].map(([f, l]) => `<button class="${ui.filter === f ? 'on' : ''}" data-a="filter" data-f="${f}">${l}</button>`).join('')}</div>
     <div id="lib" class="stack">${libraryList()}</div>
     <button class="fab" data-a="newRecipe">${I.plus}Add a recipe</button>
   </div>`;
@@ -769,13 +944,18 @@ function sheetRecipe(sh) {
 function sheetChange(sh) {
   const { k, s } = sh; const B = budgets(k)[s]; const cur = peek(k)?.plan?.[s];
   const others = openMealsText(k, s);
-  const opts = usable(s).filter((r) => r.id !== cur).map((r) => ({ r, v: score(r, s, k) })).sort((a, b) => b.v - a.v);
+  const opts = usable(s).filter((r) => r.id !== cur && !r.isBuild).map((r) => ({ r, v: score(r, s, k) })).sort((a, b) => b.v - a.v);
+  const builds = usable(s).filter((r) => r.isBuild && r.id !== cur);
   return `<div class="sh-head"><h2>Change ${SLOT[s].toLowerCase()}</h2></div>
     <span class="cap blue">HAD SOMETHING ELSE?</span>
     <div class="grid2">${(OFF_PLAN[s] || []).map(([name, kcal]) => `<button class="tile" data-a="logOff" data-name="${esc(name)}" data-kcal="${kcal}"><b>${esc(name)}</b><small>${fmt(kcal)} kcal</small></button>`).join('')}</div>
     <div class="card form-row"><input id="offName" placeholder="What did you have?" maxlength="40"><input id="offKcal" type="number" inputmode="numeric" placeholder="kcal" min="0" max="5000"><button class="btn primary small" data-a="logCustom">Log</button></div>
     <p class="hint tight">${others.length ? `Logging it resizes ${listNames(others)} so the day still adds up.` : 'Logging it updates what’s left for the day.'}</p>
     <hr>
+    ${builds.length ? `<span class="cap blue">BUILD YOUR OWN</span>
+    <p class="hint tight">Pick a base. It comes pre-filled to fit ${fmt(B)} kcal, then you swap and add what you like.</p>
+    <div class="grid2">${builds.map((r) => `<button class="tile" data-a="pickRecipe" data-rid="${r.id}"><b>${esc(r.name)}</b><small>${r.mine ? 'Your usual' : 'Build your own'}</small></button>`).join('')}</div>
+    <hr>` : ''}
     <span class="cap blue">OR SWAP THE RECIPE</span>
     <p class="hint tight">Each one is sized to fit ${fmt(B)} kcal. Fresh ideas first.</p>
     <div class="stack">${opts.slice(0, sh.more).map(({ r }) => {
@@ -783,6 +963,52 @@ function sheetChange(sh) {
       return `<button class="opt" data-a="pickRecipe" data-rid="${r.id}"><div class="row"><b>${esc(r.name)}</b><span class="kc">${fmt(r.kcal * m)} kcal</span></div><small>${Math.round(r.p * m)}g protein · ${r.mins} min${m !== 1 ? ` · ${multLabel(m)} portion` : ''}</small>${chip(n)}</button>`;
     }).join('')}</div>
     ${opts.length > sh.more ? '<button class="btn outline" data-a="moreOptions">Show more</button>' : ''}`;
+}
+function sheetBuild(sh) {
+  const st = builderState(sh); const { r, def, combo, target, planned } = st; if (!def) return '';
+  const t = comboTot(def, combo); const pct = target ? clamp(t.kcal / target, 0, 1.25) : 0;
+  const diff = Math.round(t.kcal - target);
+  const status = !Object.keys(combo).length ? 'Start picking below' : Math.abs(diff) <= 50 ? 'Spot on' : diff < 0 ? `${fmt(-diff)} kcal to go` : `${fmt(diff)} kcal over`;
+  const d = planned ? peek(sh.k) : null;
+  const where = planned ? ` · ${sh.k === todayKey() ? 'TODAY' : esc(dow(sh.k, 'long').toUpperCase())}` : '';
+  const slot = planned ? sh.s : st.slot;
+  const groups = def.groups.map((g) => {
+    const rows = g.opts.map((o) => {
+      const q = combo[o.id] || 0; const on = q > 0;
+      const amount = q ? qtyLabel(o.amt * q, o.unit === 'portion' ? '' : o.unit, 1) : qtyLabel(o.amt, o.unit === 'portion' ? '' : o.unit, 1);
+      return `<div class="bopt${on ? ' on' : ''}">
+        <button class="bmain" data-a="bPick" data-o="${esc(o.id)}" aria-pressed="${on}"><span class="${g.pick === 'one' ? 'rdot' : 'box'}">${g.pick === 'one' ? '' : I.check}</span><span class="grow"><b>${esc(o.name)}</b><small>${esc(amount)}${o.unit === 'portion' ? (q > 1 ? ' portions' : ' portion') : ''} · ${fmt(o.kcal * (q || 1))} kcal${o.p ? ` · ${Math.round(o.p * (q || 1))}g protein` : ''}</small></span></button>
+        ${on ? `<div class="stepper"><button class="sq xs" data-a="bQty" data-o="${esc(o.id)}" data-step="-1" aria-label="Less ${esc(o.name)}">${I.minus}</button><b>${q}</b><button class="sq xs" data-a="bQty" data-o="${esc(o.id)}" data-step="1" aria-label="More ${esc(o.name)}">${I.plus}</button></div>` : ''}
+        ${o.mine ? `<button class="iconbtn" data-a="bDelOwn" data-o="${esc(o.id)}" aria-label="Remove ${esc(o.name)} from the list">${I.x}</button>` : ''}
+      </div>`;
+    }).join('');
+    const form = sh.addG === g.id ? `<div class="ownform"><input id="ownName" placeholder="Name, e.g. Lidl granola" maxlength="40"><div class="row gap"><input id="ownKcal" type="number" inputmode="numeric" placeholder="kcal"><input id="ownP" type="number" inputmode="numeric" placeholder="protein g"></div><small class="muted">Calories for the amount you’d usually add.</small><div class="row gap"><button class="btn soft small" data-a="bCancelOwn">Cancel</button><button class="btn primary small grow" data-a="bOwn">Add to ${esc(g.name.toLowerCase())}</button></div></div>`
+      : `<button class="addrow sm" data-a="bOwnOpen" data-g="${esc(g.id)}">${I.plus}Add your own</button>`;
+    return `<div class="bgroup"><div class="sec"><h2>${esc(g.name.toUpperCase())}</h2><span>${g.pick === 'one' ? 'Pick one' : 'Add any'}</span></div><div class="card list">${rows}${form}</div></div>`;
+  }).join('');
+  const slotChips = !planned && (r.slots || []).length > 1 ? `<div class="seg">${r.slots.map((x) => `<button class="${slot === x ? 'on' : ''}" data-a="bSlot" data-s="${x}">${SLOT[x]}</button>`).join('')}</div>` : '';
+  const addDaysChips = Array.from({ length: 7 }, (_, i) => { const kk = addDays(todayKey(), i); return `<button class="daychip sm${(sh.addOff || 0) === i ? ' on' : ''}" data-a="addOff" data-off="${i}"><span>${esc(dow(kk).toUpperCase())}</span><b>${dnum(kk)}</b></button>`; }).join('');
+  return `<div class="sh-head"><span class="slot">${SLOT[slot].toUpperCase()}${where} · BUILD YOUR OWN</span><h2>${esc(r.name)}</h2>
+      <p class="muted">${planned && !d?.comboUser?.[sh.s] ? 'Pre-filled to fit your day. ' : ''}Tap to add or swap, use − and + for more or less.</p></div>
+    <div class="row gap wrap">
+      <button class="btn soft small" data-a="bScratch">Start from scratch</button>
+      ${(planned ? d?.comboUser?.[sh.s] : sh.edited) ? '<button class="btn soft small" data-a="bReset">Back to suggested</button>' : ''}
+    </div>
+    ${slotChips}
+    ${groups}
+    <div class="row between wrap">
+      ${sh.saving ? `<div class="ownform grow"><input id="usualName" placeholder="Name it, e.g. My usual granola" maxlength="40" value="${esc(r.mine ? '' : 'My ' + r.name.toLowerCase())}"><div class="row gap"><button class="btn soft small" data-a="closeSaving">Cancel</button><button class="btn primary small grow" data-a="bSave">Save as my usual</button></div></div>` : `<button class="btn outline small" data-a="bSaveOpen">${I.star}Save as my usual</button>`}
+      ${r.mine ? `<button class="btn soft tiny danger" data-a="delRecipe" data-rid="${r.id}">Delete</button>` : `<button class="btn soft tiny warn" data-a="block" data-rid="${r.id}">${I.thumb}Not for me</button>`}
+    </div>
+    ${planned ? '' : `<div class="sec"><h2>ADD TO A DAY</h2></div><div class="days">${addDaysChips}</div>`}
+    <div class="sh-actions col">
+      <div class="bbar"><div class="row"><b>${fmt(t.kcal)} <span>of ${fmt(target)} kcal</span></b><span class="${Math.abs(diff) <= 50 && Object.keys(combo).length ? 'ok' : ''}">${status}</span></div>
+        <i><em class="${diff > 50 ? 'over' : ''}" style="width:${Math.round(Math.min(pct, 1) * 100)}%"></em></i><small>${Math.round(t.p)}g protein · ${Math.round(t.c)}g carbs · ${Math.round(t.f)}g fat</small></div>
+      <div class="row gap">
+        <button class="btn outline" data-a="bTop">${I.sliders}Top me up</button>
+        ${planned ? `<button class="btn primary grow" data-a="closeSheet">Done</button>` : `<button class="btn primary grow" data-a="addToPlan">Add to ${(sh.addOff || 0) === 0 ? 'today' : esc(dow(addDays(todayKey(), sh.addOff), 'long'))}</button>`}
+      </div>
+    </div>`;
 }
 function sheetIng(sh) {
   const r = R(sh.rid); const nm = sh.ing; const alts = SUBS[nm] || [];
@@ -843,7 +1069,7 @@ function sheetConfirmReset() {
 const TOUR = [
   { icon: 'today', h: 'Your day, sorted', p: 'Tell Prep Pal your daily calories and it plans breakfast, lunch and dinner for the week. Each portion is sized so the day adds up to your target.', pic: 'ring' },
   { icon: 'check', h: 'Tick meals off', p: 'When you’ve eaten a meal, tap Mark eaten. The ring fills up and shows what’s left for the day. Tap a meal to see the recipe and ingredients.', pic: 'meal' },
-  { icon: 'swap', h: 'Had something else? No problem', p: 'Tap Change on a meal to log what you really had, like a café breakfast or a takeaway. The rest of the day resizes so you still land on target. You can also pick a different recipe there.', pic: 'change' },
+  { icon: 'swap', h: 'Had something else? No problem', p: 'Tap Change on a meal to log what you really had, like a café breakfast or a takeaway. The rest of the day resizes so you still land on target. You can also pick a different recipe there, or build your own bowl, wrap or stir-fry.', pic: 'change' },
   { icon: 'repeat', h: 'Your everyday regulars', p: 'Have a latte every morning? Add it under Me → Every day. It’s logged for you each day and your meals are sized around it. Snacks and drinks go under Extras on Today.', pic: 'regular' },
   { icon: 'thumb', h: 'Make it yours', p: 'In any recipe, tap an ingredient to swap it, like chicken for turkey. Tell it foods you don’t like and they’re swapped out everywhere. “Not for me” hides a recipe for good.', pic: 'taste' },
   { icon: 'prep', h: 'Prep and shop', p: 'The Prep tab has a shopping list for the next 3 days or the whole week, what’s worth batch cooking, and the week at a glance. Tick things off as you shop.', pic: 'shop' },
@@ -878,6 +1104,7 @@ const FAQ = [
   ['I don’t want a recipe to come up again', 'Open it and tap “Not for me”. It’s taken out of your plans straight away. You can bring it back under Me → Food preferences.'],
   ['Why does it say “Had 3× in 2 weeks”?', 'Prep Pal keeps an eye on variety. Recipes you’ve had a lot recently are flagged, and new ones or ones you haven’t had for a while are suggested first. Tap Change if you fancy something different.'],
   ['Can I plan ahead or change another day?', 'Yes. Tap a day along the top of Today to see and change that day’s meals. The Prep tab shows the whole week, and the shopping list covers the next 3 days or the full week.'],
+  ['What are the “Build your own” meals?', 'They’re meals like a granola bowl, a breakfast burrito or a stir-fry, where you choose what goes in. Each one comes pre-filled to fit your calories. Tap things to swap them, use − and + for more or less, or tap “Start from scratch”. “Top me up” fills any gap, favouring protein. You can add your own options, like a favourite granola, and save a combo you like as “my usual”. To try one, tap Change on a meal, or look under Recipes → Build your own.'],
   ['Can I add my own recipes?', 'Yes. Go to Recipes and tap “Add a recipe”. Put in the calories for one portion and Prep Pal sizes it to fit your day like any other.'],
   ['Does it work with no signal?', 'Yes, once it’s been added to your home screen and opened once. Anything you do offline is saved on the phone and syncs when you’re back online.'],
   ['Can other people see my data?', 'No. When you sign in, your plan is stored privately in your own account. Nobody else can see it.'],
@@ -893,18 +1120,18 @@ function sheetHelp() {
 function sheetInstall() {
   const ios = /iphone|ipad|ipod/i.test(navigator.userAgent);
   const steps = ios
-    ? ['Open this page in Safari (it won’t work from inside another app).', 'Tap the Share button: the square with an arrow, at the bottom or top of the screen.', 'Scroll down and tap “Add to Home Screen”, then “Add”.', 'Open Prep Pal from the new icon on your home screen.']
+    ? ['Open this page in Chrome (it won’t work from inside another app, like WhatsApp).', 'Tap the Share icon next to the address bar.', 'Tap “Add to Home Screen”, then “Add”.', 'Open Prep Pal from the new icon on your home screen.']
     : ['Open this page in Chrome.', 'Tap the ⋮ menu in the top right corner.', 'Tap “Install app” or “Add to Home screen”, then confirm.', 'Open Prep Pal from the new icon on your home screen.'];
   return `<div class="sh-head"><h2>Add it to your home screen</h2><p class="muted">It then opens like a normal app, full screen, and works with no signal.</p></div>
     <ol class="steps">${steps.map((x) => `<li>${esc(x)}</li>`).join('')}</ol>
-    <p class="hint">${ios ? 'On an Android phone? Use Chrome’s ⋮ menu → Install app instead.' : 'On an iPhone? Use Safari’s Share button → Add to Home Screen instead.'}</p>
+    <p class="hint">${ios ? 'On an Android phone? Tap Chrome’s ⋮ menu → Install app instead.' : 'On an iPhone? In Chrome, tap the Share icon next to the address bar → Add to Home Screen instead.'}</p>
     <div class="sh-actions"><button class="btn outline grow" data-a="closeSheet">Later</button><button class="btn primary grow" data-a="installed">I’ve done it</button></div>`;
 }
 function renderSheet() {
   const sh = ui.sheet;
   if (!sh) { if ($sheet.innerHTML) { $sheet.innerHTML = ''; document.body.classList.remove('locked'); } return; }
   const prev = $sheet.querySelector('.sheet-body'); const top = prev && prev.dataset.type === sh.type + (sh.rid || '') ? prev.scrollTop : 0;
-  const html = { recipe: sheetRecipe, change: sheetChange, ing: sheetIng, dislikes: sheetDislikes, extra: sheetExtra, newRecipe: sheetNewRecipe, split: sheetSplit, confirmReset: sheetConfirmReset, tour: sheetTour, help: sheetHelp, install: sheetInstall }[sh.type]?.(sh) || '';
+  const html = { recipe: sheetRecipe, change: sheetChange, ing: sheetIng, dislikes: sheetDislikes, extra: sheetExtra, newRecipe: sheetNewRecipe, split: sheetSplit, confirmReset: sheetConfirmReset, build: sheetBuild, tour: sheetTour, help: sheetHelp, install: sheetInstall }[sh.type]?.(sh) || '';
   $sheet.innerHTML = `<div class="scrim" data-a="closeSheet"></div><div class="sheet-body" role="dialog" aria-modal="true" data-type="${esc(sh.type + (sh.rid || ''))}"><div class="sh-top"><div class="grab" aria-hidden="true"></div><button class="sh-x" data-a="closeSheet" aria-label="Close">${I.x}</button></div>${html}</div>`;
   $sheet.querySelector('.sheet-body').scrollTop = top;
   document.body.classList.add('locked');
@@ -951,7 +1178,7 @@ function viewAuth() {
       <h1>Eat to your target, without the maths.</h1>
       <p class="soft">Sign in so your plan and history follow you between devices.</p>
       <button class="btn aqua" data-a="google"${a.busy ? ' disabled' : ''}>Continue with Google</button>
-      ${/iphone|ipad|ipod/i.test(navigator.userAgent) && isInstalled() ? `<div class="iosnote">${I.help}<span>On iPhone, you’ll need to type your Google email this once, as apps on the home screen can’t see your Safari sign-ins. Tap the <b>key icon</b> above the keyboard to fill it in. You’ll stay signed in after that.</span></div>` : ''}
+      ${/iphone|ipad|ipod/i.test(navigator.userAgent) && isInstalled() ? `<div class="iosnote">${I.help}<span>On iPhone, you’ll need to type your Google email this once, as apps on the home screen can’t see your browser’s sign-ins. Tap the <b>key icon</b> above the keyboard to fill it in. You’ll stay signed in after that.</span></div>` : ''}
       <div class="or"><span>or use email</span></div>
       <input id="authEmail" type="email" autocomplete="email" placeholder="Email">
       <input id="authPass" type="password" autocomplete="${a.mode === 'create' ? 'new-password' : 'current-password'}" placeholder="Password">

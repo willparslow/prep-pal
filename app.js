@@ -1092,8 +1092,28 @@ function paintSync() {
   el.textContent = { local: 'On this phone', synced: 'Synced', saving: 'Saving…', offline: 'Offline · saved here', error: 'Not syncing' }[sync] || '';
 }
 
+/* ---------------- updates ----------------
+ * When a new version is published, the service worker downloads it in the background
+ * and a banner appears with an Update button. It checks again each time the app is reopened. */
+function showUpdateBanner() {
+  if (document.getElementById('update-banner')) return;
+  const el = document.createElement('div');
+  el.id = 'update-banner'; el.setAttribute('role', 'status');
+  el.innerHTML = '<span><b>Update ready</b>A new version of Prep Pal has downloaded.</span><button type="button">Update app</button>';
+  el.querySelector('button').addEventListener('click', () => location.reload());
+  document.body.appendChild(el);
+}
+function registerUpdates() {
+  if (!('serviceWorker' in navigator) || !(location.protocol === 'https:' || location.hostname === 'localhost')) return;
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController) showUpdateBanner(); });
+  navigator.serviceWorker.register('./sw.js').then((reg) => {
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && navigator.onLine) reg.update().catch(() => {}); });
+  }).catch(() => {});
+}
+
 async function start() {
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
+  registerUpdates();
   const forceLocal = new URLSearchParams(location.search).has('local');
   if (!firebaseConfig || forceLocal) {
     store = localStore(); sync = 'local';

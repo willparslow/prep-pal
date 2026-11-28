@@ -53,12 +53,16 @@ function freshState() {
     target: 2500, on: { b: true, l: true, d: true }, split: { ...SPLIT },
     regulars: [], dislikes: {}, blocked: {}, subs: {}, favs: {}, custom: {},
     days: {}, shop: {}, shopFor: '',
+    help: { tour: false, hide: false, did: {} },
   };
 }
 function normalize(s) {
   const f = freshState();
   s = Object.assign(f, s || {});
   for (const k of ['on', 'split']) s[k] = Object.assign({}, f[k], s[k]);
+  s.help = Object.assign({ tour: false, hide: false, did: {} }, s.help); s.help.did ||= {};
+  // People who were already using the app before the guide existed don't need the tour
+  if (s.setup && Object.keys(s.days).length && s.help.tour === false) s.help.tour = true;
   // Keep the last 90 days of history; older days aren't used for anything
   const cutoff = addDays(todayKey(), -90);
   for (const k of Object.keys(s.days)) if (k < cutoff) delete s.days[k];
@@ -261,7 +265,7 @@ function openMealsText(k, except) {
   return budgets(k).open.filter((s) => s !== except).map((s) => SLOT[s].toLowerCase());
 }
 const A = {
-  tab(el) { ui.tab = el.dataset.tab; ls.set('pp.tab', ui.tab); ui.sheet = null; render(); scrollTo(0, 0); },
+  tab(el) { if (el.dataset.tab === 'prep' && !S.help.did.shop) { did('shop'); save(true); } ui.tab = el.dataset.tab; ls.set('pp.tab', ui.tab); ui.sheet = null; render(); scrollTo(0, 0); },
   day(el) { ui.off = Number(el.dataset.off); render(); },
   goDay(el) { ui.off = Number(el.dataset.off); ui.tab = 'today'; ls.set('pp.tab', 'today'); render(); scrollTo(0, 0); },
   eat(el) {
@@ -275,7 +279,7 @@ const A = {
   },
   open(el) { ui.sheet = { type: 'recipe', rid: el.dataset.rid, k: el.dataset.k || null, s: el.dataset.s || null, m: 1, addOff: ui.off }; render(); },
   change(el) { ui.sheet = { type: 'change', k: el.dataset.k, s: el.dataset.s, custom: 500, more: 6 }; render(); },
-  closeSheet() { ui.sheet = null; render(); },
+  closeSheet() { if (ui.sheet?.type === 'tour') return A.tourDone(); ui.sheet = null; render(); },
   portion(el) {
     const sh = ui.sheet; const step = Number(el.dataset.step);
     if (sh.k && sh.s) { const d = day(sh.k); d.mult[sh.s] = clamp(Math.round((multFor(sh.k, sh.s) + step) * 4) / 4, 0.25, 4); d.multUser[sh.s] = true; save(); }
@@ -284,7 +288,7 @@ const A = {
   portionAuto() { const sh = ui.sheet; const d = day(sh.k); delete d.mult[sh.s]; delete d.multUser[sh.s]; save(); },
   logOff(el) {
     const { k, s } = ui.sheet; const name = el.dataset.name; const kcal = Number(el.dataset.kcal);
-    const d = day(k); d.rep[s] = { name, kcal }; delete d.eaten[s]; delete d.mult[s]; delete d.multUser[s];
+    did('change'); const d = day(k); d.rep[s] = { name, kcal }; delete d.eaten[s]; delete d.mult[s]; delete d.multUser[s];
     ui.sheet = null; save();
     const others = openMealsText(k);
     toast(others.length ? `${cap(listNames(others))} resized to keep you on ${fmt(S.target)}` : `${name} logged`);
@@ -298,7 +302,7 @@ const A = {
   },
   undoRep(el) { const { k, s } = el.dataset; delete day(k).rep[s]; save(); },
   pickRecipe(el) {
-    const { k, s } = ui.sheet; const d = day(k);
+    did('change'); const { k, s } = ui.sheet; const d = day(k);
     d.plan[s] = el.dataset.rid; delete d.mult[s]; delete d.multUser[s]; delete d.eaten[s]; delete d.rep[s];
     ui.sheet = null; save(); toast(`Swapped in ${R(el.dataset.rid).name}`);
   },
@@ -313,12 +317,12 @@ const A = {
   ingOpen(el) { ui.sheet = { ...ui.sheet, type: 'ing', back: { ...ui.sheet }, ing: el.dataset.ing }; render(); },
   ingBack() { ui.sheet = ui.sheet.back; render(); },
   ingPick(el) {
-    const sh = ui.sheet; const key = sh.rid + '|' + sh.ing; S.subs[key] = el.dataset.alt;
+    did('taste'); const sh = ui.sheet; const key = sh.rid + '|' + sh.ing; S.subs[key] = el.dataset.alt;
     ui.sheet = sh.back; save();
     if (el.dataset.alt !== 'orig') toast(`Using ${el.dataset.alt} instead`);
   },
   dislike(el) {
-    const nm = el.dataset.ing; S.dislikes[nm] = !S.dislikes[nm]; if (!S.dislikes[nm]) delete S.dislikes[nm];
+    did('taste'); const nm = el.dataset.ing; S.dislikes[nm] = !S.dislikes[nm]; if (!S.dislikes[nm]) delete S.dislikes[nm];
     for (const k of Object.keys(S.subs)) if (k.endsWith('|' + nm)) delete S.subs[k];
     gen++; ensurePlans(); save();
     if (S.dislikes[nm]) toast(SUBS[nm] ? `Noted. ${cap(SUBS[nm][0][0])} will be used instead` : 'Noted. Recipes that need it won’t be suggested');
@@ -387,9 +391,27 @@ const A = {
   },
   setupNext() {
     if (ui.setupStep === 1) { ui.setupStep = 2; render(); return; }
-    S.setup = true; ui.setupStep = 1; gen++; ensurePlans(); save(); toast('Your week is planned');
+    S.setup = true; ui.setupStep = 1; gen++; ensurePlans();
+    if (!S.help.tour) ui.sheet = { type: 'tour', i: 0 };
+    save();
   },
   setupBack() { ui.setupStep = 1; render(); },
+  tour() { ui.sheet = { type: 'tour', i: 0 }; render(); },
+  tourStep(el) { ui.sheet.i = Number(el.dataset.i); render(); },
+  tourDone() { S.help.tour = true; ui.sheet = null; ui.tab = 'today'; ui.off = 0; save(); scrollTo(0, 0); },
+  help() { ui.sheet = { type: 'help' }; render(); },
+  install() { ui.sheet = { type: 'install' }; render(); },
+  installed() { did('install'); ui.sheet = null; save(); },
+  hideGuide() { S.help.hide = true; save(); toast('Guide hidden. Find it again under Me → Help and tips'); },
+  showGuide() { S.help.hide = false; ui.sheet = null; ui.tab = 'today'; ui.off = 0; save(); scrollTo(0, 0); },
+  guideGo(el) {
+    const g = el.dataset.g; const k = todayKey();
+    if (g === 'eat' || g === 'change') { ui.tab = 'today'; ui.off = 0; render(); document.querySelector('.meal')?.scrollIntoView({ behavior: 'smooth', block: 'center' }); toast(g === 'eat' ? 'Tap “Mark eaten” on a meal once you’ve had it' : 'Tap “Change” on a meal to log something else or swap it'); return; }
+    if (g === 'regular') { ui.sheet = { type: 'extra', mode: 'regular', k }; return render(); }
+    if (g === 'taste') { ui.sheet = { type: 'dislikes' }; return render(); }
+    if (g === 'shop') { did('shop'); ui.tab = 'prep'; ls.set('pp.tab', 'prep'); save(); scrollTo(0, 0); return; }
+    if (g === 'install') return A.install();
+  },
   splitInfo() { ui.sheet = { type: 'split' }; render(); },
   export() {
     const blob = new Blob([JSON.stringify(S, null, 1)], { type: 'application/json' });
@@ -413,6 +435,31 @@ const A = {
     try { await store.reset(e); authScreen.error = ''; toast('Password reset email sent'); } catch (err) { authScreen.error = authMsg(err); render(); }
   },
 };
+function did(what) { if (!S.help.did[what]) { S.help.did[what] = true; gen++; } }
+const isInstalled = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+function guideSteps() {
+  const any = (fn) => Object.values(S.days).some(fn);
+  return [
+    { g: 'target', t: 'Set your daily calories', sub: 'Done. Change it any time under Me.', done: true },
+    { g: 'eat', t: 'Tick off a meal', sub: 'Tap “Mark eaten” once you’ve had it', done: any((d) => SLOTS.some((s) => d.eaten?.[s])) },
+    { g: 'regular', t: 'Add something you have every day', sub: 'Like a morning latte. It’s logged for you', done: S.regulars.length > 0 },
+    { g: 'change', t: 'Change a meal', sub: 'Log what you really had, or pick another recipe', done: !!S.help.did.change || any((d) => SLOTS.some((s) => d.rep?.[s])) },
+    { g: 'taste', t: 'Tell it what you don’t like', sub: 'It swaps those foods out for you', done: !!S.help.did.taste || Object.keys(S.dislikes).length > 0 || Object.keys(S.blocked).length > 0 },
+    { g: 'shop', t: 'Look at your shopping list', sub: 'In Prep, for the next few days', done: !!S.help.did.shop },
+    { g: 'install', t: 'Add it to your home screen', sub: 'So it opens like an app, even with no signal', done: !!S.help.did.install || isInstalled() },
+  ];
+}
+function guideCard() {
+  if (S.help.hide) return '';
+  const steps = guideSteps(); const n = steps.filter((x) => x.done).length;
+  if (n === steps.length) return `<div class="guide done"><div class="row"><b>You’re all set</b><button class="link" data-a="hideGuide">Hide</button></div><p class="muted">You’ve tried everything. Help and tips are always under Me.</p></div>`;
+  const next = steps.find((x) => !x.done);
+  return `<section class="guide">
+    <div class="row"><span class="cap blue">GETTING STARTED · ${n} OF ${steps.length}</span><button class="link" data-a="hideGuide">Hide</button></div>
+    <div class="gbar"><i style="width:${Math.round(n / steps.length * 100)}%"></i></div>
+    <div class="glist">${steps.map((x) => `<button class="gstep${x.done ? ' done' : ''}${x === next ? ' next' : ''}" ${x.done ? 'disabled' : `data-a="guideGo" data-g="${x.g}"`}><span class="gdot">${x.done ? I.check : ''}</span><span class="grow"><b>${esc(x.t)}</b>${x === next ? `<small>${esc(x.sub)}</small>` : ''}</span>${x.done ? '' : I.chev}</button>`).join('')}</div>
+  </section>`;
+}
 function setTarget(t) {
   S.target = clamp(Math.round(t / 10) * 10, 1000, 6000);
   for (let i = 0; i < 7; i++) { const d = peek(addDays(todayKey(), i)); if (d) for (const s of SLOTS) if (!d.eaten[s] && !d.multUser[s]) delete d.mult[s]; }
@@ -481,6 +528,8 @@ const I = {
   shield: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M8.5 12l2.5 2.5 4.5-5"/></svg>',
   back: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>',
   thumb: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 14V4M7 14l3.5 6c1.5 0 2.5-1 2.5-2.5V15h5.2a2 2 0 0 0 2-2.3l-1.2-6.5A2 2 0 0 0 17 4.5H7"/></svg>',
+  chev: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg>',
+  help: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17h.01"/></svg>',
   share: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4M8 8l4-4 4 4"/><path d="M5 13v5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5"/></svg>',
 };
 const chip = (n) => n ? `<span class="nudge ${n.tone}">${esc(n.text)}</span>` : '';
@@ -490,7 +539,7 @@ function header() {
   const label = { local: 'On this phone', synced: 'Synced', saving: 'Saving…', offline: 'Offline · saved here', error: 'Not syncing' }[sync] || '';
   return `<header class="top">
     <div class="brand"><span class="logo">${I.logo}</span><b>PREP PAL</b></div>
-    <span class="sync ${sync}">${esc(label)}</span>
+    <div class="row"><span class="sync ${sync}">${esc(label)}</span><button class="iconbtn helpbtn" data-a="help" aria-label="Help">${I.help}</button></div>
   </header>`;
 }
 
@@ -555,6 +604,7 @@ function viewToday() {
         <small>Plan comes to ${fmt(t.planned)} kcal</small>
       </div>
     </section>
+    ${isToday ? guideCard() : ''}
     ${complete ? `<div class="banner good">${I.shield}<div><b>Day complete</b><span>Every meal done and you’re on target.</span></div></div>` : ''}
     ${rebalanced ? `<div class="banner info">${I.sliders}<span>${esc(cap(listNames(openNames)))} ${openNames.length === 1 ? 'has' : 'have'} been resized around what you’ve had, so you still land on ${fmt(S.target)}.</span></div>` : ''}
     <section>
@@ -673,6 +723,7 @@ function viewMe() {
     </section>
     <section class="card list">
       ${user ? `<div class="li"><div class="grow"><b>Signed in</b><small>${esc(user.email || '')} · syncs across your devices</small></div><button class="btn soft tiny" data-a="signOut">Sign out</button></div>` : `<div class="li"><div class="grow"><b>Saved on this phone</b><small>Set up Firebase (see SETUP.md) to sync between devices</small></div></div>`}
+      <button class="li" data-a="help"><span class="ico">${I.help}</span><span class="grow"><b>Help and tips</b><small>How Prep Pal works, and the quick tour</small></span>${I.chev}</button>
       <button class="li" data-a="export"><span class="grow"><b>Back up my data</b><small>Download a file you can restore from</small></span></button>
       <button class="li" data-a="import"><span class="grow"><b>Restore from a backup</b></span></button>
       <button class="li danger" data-a="reset"><span class="grow"><b>Start again</b><small>Clears your plans, history and settings</small></span></button>
@@ -789,11 +840,71 @@ function sheetConfirmReset() {
   return `<div class="sh-head"><h2>Start again?</h2><p class="muted">This clears your plans, history, recipes and settings${user ? ' on every device' : ''}. Back up first if you might want them.</p></div>
     <div class="sh-actions"><button class="btn outline grow" data-a="closeSheet">Cancel</button><button class="btn danger grow" data-a="doReset">Clear everything</button></div>`;
 }
+const TOUR = [
+  { icon: 'today', h: 'Your day, sorted', p: 'Tell Prep Pal your daily calories and it plans breakfast, lunch and dinner for the week. Each portion is sized so the day adds up to your target.', pic: 'ring' },
+  { icon: 'check', h: 'Tick meals off', p: 'When you’ve eaten a meal, tap Mark eaten. The ring fills up and shows what’s left for the day. Tap a meal to see the recipe and ingredients.', pic: 'meal' },
+  { icon: 'swap', h: 'Had something else? No problem', p: 'Tap Change on a meal to log what you really had, like a café breakfast or a takeaway. The rest of the day resizes so you still land on target. You can also pick a different recipe there.', pic: 'change' },
+  { icon: 'repeat', h: 'Your everyday regulars', p: 'Have a latte every morning? Add it under Me → Every day. It’s logged for you each day and your meals are sized around it. Snacks and drinks go under Extras on Today.', pic: 'regular' },
+  { icon: 'thumb', h: 'Make it yours', p: 'In any recipe, tap an ingredient to swap it, like chicken for turkey. Tell it foods you don’t like and they’re swapped out everywhere. “Not for me” hides a recipe for good.', pic: 'taste' },
+  { icon: 'prep', h: 'Prep and shop', p: 'The Prep tab has a shopping list for the next 3 days or the whole week, what’s worth batch cooking, and the week at a glance. Tick things off as you shop.', pic: 'shop' },
+];
+function tourPic(kind) {
+  if (kind === 'ring') return `<div class="tp ring-pic"><svg viewBox="0 0 124 124"><circle cx="62" cy="62" r="54" class="track"/><circle cx="62" cy="62" r="54" class="plan" style="stroke-dasharray:300 340"/><circle cx="62" cy="62" r="54" class="eat" style="stroke-dasharray:130 340"/></svg><div class="ring-in"><b>960</b><small>of 2,500 kcal</small></div></div>`;
+  if (kind === 'meal') return `<div class="tp"><div class="mini"><span class="slot">BREAKFAST</span><b>Protein porridge with banana</b><small>575 kcal · 42g protein</small><span class="fakebtn primary">${I.check}Eaten</span></div></div>`;
+  if (kind === 'change') return `<div class="tp"><div class="mini"><span class="slot">HAD SOMETHING ELSE?</span><div class="minigrid"><span>Café breakfast<small>750 kcal</small></span><span>Bacon roll<small>450 kcal</small></span></div><small class="ok">Lunch and dinner resized</small></div></div>`;
+  if (kind === 'regular') return `<div class="tp"><div class="mini"><span class="slot">EVERY DAY</span><div class="minirow">${I.repeat}<b>Morning latte</b><small>160 kcal</small></div></div></div>`;
+  if (kind === 'taste') return `<div class="tp"><div class="mini"><span class="slot">SWAP CHICKEN BREAST</span><div class="minirow sel"><i></i><b>Turkey breast</b><small>−10 kcal</small></div><div class="minirow"><i></i><b>King prawns</b><small>−60 kcal</small></div></div></div>`;
+  return `<div class="tp"><div class="mini"><span class="slot">SHOPPING LIST</span><div class="minirow"><i class="bx on">${I.check}</i><b>Chicken breast</b><small>450g</small></div><div class="minirow"><i class="bx"></i><b>Basmati rice</b><small>225g</small></div></div></div>`;
+}
+function sheetTour(sh) {
+  const i = sh.i || 0; const st = TOUR[i]; const last = i === TOUR.length - 1;
+  return `<div class="tour">
+    ${tourPic(st.pic)}
+    <div class="dots">${TOUR.map((_, j) => `<button class="${j === i ? 'on' : ''}" data-a="tourStep" data-i="${j}" aria-label="Step ${j + 1}"></button>`).join('')}</div>
+    <span class="cap blue">QUICK TOUR · ${i + 1} OF ${TOUR.length}</span>
+    <h2>${esc(st.h)}</h2>
+    <p>${esc(st.p)}</p>
+  </div>
+  <div class="sh-actions">
+    ${i > 0 ? `<button class="btn outline" data-a="tourStep" data-i="${i - 1}">Back</button>` : `<button class="btn outline" data-a="tourDone">Skip</button>`}
+    ${last ? '<button class="btn primary grow" data-a="tourDone">Let’s go</button>' : `<button class="btn primary grow" data-a="tourStep" data-i="${i + 1}">Next</button>`}
+  </div>`;
+}
+const FAQ = [
+  ['How does it work out my portions?', 'Your daily calories are shared between your meals: a quarter for breakfast, about a third for lunch and the rest for dinner (you can change this under Me). Each recipe is then scaled up or down to fit, so “1.5× portion” means one and a half times the recipe. The ingredients scale with it.'],
+  ['What if I eat something that isn’t on the plan?', 'Tap Change on that meal and pick what you had, or type it in with roughly how many calories. For snacks and drinks, use “Log a snack or drink” under Extras. Any meals you haven’t eaten yet shrink or grow so the day still adds up.'],
+  ['I have the same thing every day. Do I log it each time?', 'No. Add it under Me → Every day and it’s logged for you each morning. If you skip it one day, tap “Not today” next to it on the Today screen.'],
+  ['I don’t like something in a recipe', 'Open the recipe and tap the ingredient to choose a swap. If you never want it, tick “I don’t like…” and it’s swapped out of every recipe, or recipes that need it stop being suggested. You can see and undo all of this under Me → Food preferences.'],
+  ['I don’t want a recipe to come up again', 'Open it and tap “Not for me”. It’s taken out of your plans straight away. You can bring it back under Me → Food preferences.'],
+  ['Why does it say “Had 3× in 2 weeks”?', 'Prep Pal keeps an eye on variety. Recipes you’ve had a lot recently are flagged, and new ones or ones you haven’t had for a while are suggested first. Tap Change if you fancy something different.'],
+  ['Can I plan ahead or change another day?', 'Yes. Tap a day along the top of Today to see and change that day’s meals. The Prep tab shows the whole week, and the shopping list covers the next 3 days or the full week.'],
+  ['Can I add my own recipes?', 'Yes. Go to Recipes and tap “Add a recipe”. Put in the calories for one portion and Prep Pal sizes it to fit your day like any other.'],
+  ['Does it work with no signal?', 'Yes, once it’s been added to your home screen and opened once. Anything you do offline is saved on the phone and syncs when you’re back online.'],
+  ['Can other people see my data?', 'No. When you sign in, your plan is stored privately in your own account. Nobody else can see it.'],
+  ['Are the calories exact?', 'They’re good estimates per portion. If a number really matters, check the packet labels.'],
+];
+function sheetHelp() {
+  return `<div class="sh-head"><h2>Help and tips</h2><p class="muted">Quick answers to the things people ask most.</p></div>
+    <div class="row gap"><button class="btn primary grow" data-a="tour">Replay the quick tour</button></div>
+    ${S.help.hide ? '<button class="btn outline" data-a="showGuide">Show the Getting started list again</button>' : ''}
+    ${isInstalled() ? '' : `<button class="btn outline" data-a="install">${I.plus}How to add it to your home screen</button>`}
+    <div class="faq">${FAQ.map(([q, a]) => `<details><summary>${esc(q)}${I.chev}</summary><p>${esc(a)}</p></details>`).join('')}</div>`;
+}
+function sheetInstall() {
+  const ios = /iphone|ipad|ipod/i.test(navigator.userAgent);
+  const steps = ios
+    ? ['Open this page in Safari (it won’t work from inside another app).', 'Tap the Share button: the square with an arrow, at the bottom or top of the screen.', 'Scroll down and tap “Add to Home Screen”, then “Add”.', 'Open Prep Pal from the new icon on your home screen.']
+    : ['Open this page in Chrome.', 'Tap the ⋮ menu in the top right corner.', 'Tap “Install app” or “Add to Home screen”, then confirm.', 'Open Prep Pal from the new icon on your home screen.'];
+  return `<div class="sh-head"><h2>Add it to your home screen</h2><p class="muted">It then opens like a normal app, full screen, and works with no signal.</p></div>
+    <ol class="steps">${steps.map((x) => `<li>${esc(x)}</li>`).join('')}</ol>
+    <p class="hint">${ios ? 'On an Android phone? Use Chrome’s ⋮ menu → Install app instead.' : 'On an iPhone? Use Safari’s Share button → Add to Home Screen instead.'}</p>
+    <div class="sh-actions"><button class="btn outline grow" data-a="closeSheet">Later</button><button class="btn primary grow" data-a="installed">I’ve done it</button></div>`;
+}
 function renderSheet() {
   const sh = ui.sheet;
   if (!sh) { if ($sheet.innerHTML) { $sheet.innerHTML = ''; document.body.classList.remove('locked'); } return; }
   const prev = $sheet.querySelector('.sheet-body'); const top = prev && prev.dataset.type === sh.type + (sh.rid || '') ? prev.scrollTop : 0;
-  const html = { recipe: sheetRecipe, change: sheetChange, ing: sheetIng, dislikes: sheetDislikes, extra: sheetExtra, newRecipe: sheetNewRecipe, split: sheetSplit, confirmReset: sheetConfirmReset }[sh.type]?.(sh) || '';
+  const html = { recipe: sheetRecipe, change: sheetChange, ing: sheetIng, dislikes: sheetDislikes, extra: sheetExtra, newRecipe: sheetNewRecipe, split: sheetSplit, confirmReset: sheetConfirmReset, tour: sheetTour, help: sheetHelp, install: sheetInstall }[sh.type]?.(sh) || '';
   $sheet.innerHTML = `<div class="scrim" data-a="closeSheet"></div><div class="sheet-body" role="dialog" aria-modal="true" data-type="${esc(sh.type + (sh.rid || ''))}"><div class="grab"></div>${html}</div>`;
   $sheet.querySelector('.sheet-body').scrollTop = top;
   document.body.classList.add('locked');

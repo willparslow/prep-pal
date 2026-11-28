@@ -8,6 +8,7 @@ Your daily calorie target, turned into breakfast, lunch and dinner, with each po
 - **Your tastes:** tap any ingredient to swap it (chicken → turkey, rice → cauliflower rice and so on). Mark foods you don't like and they're swapped out everywhere. "Not for me" hides a recipe.
 - **Prep:** a shopping list for the next 3 days or the week that you can tick off and share, a batch-cook list, and a week overview.
 - **Recipes:** 50 built-in recipes, plus your own.
+- **Built-in help:** a quick tour after setup, a Getting started checklist on Today that ticks itself off, and a Help page (the ? button) with plain-English answers and home-screen instructions.
 - Works offline as a home-screen app. Syncs between devices once Firebase is set up.
 
 Setup: see [SETUP.md](SETUP.md).

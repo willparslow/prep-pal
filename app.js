@@ -951,6 +951,7 @@ function viewAuth() {
       <h1>Eat to your target, without the maths.</h1>
       <p class="soft">Sign in so your plan and history follow you between devices.</p>
       <button class="btn aqua" data-a="google"${a.busy ? ' disabled' : ''}>Continue with Google</button>
+      ${/iphone|ipad|ipod/i.test(navigator.userAgent) && isInstalled() ? `<div class="iosnote">${I.help}<span>On iPhone, you’ll need to type your Google email this once, as apps on the home screen can’t see your Safari sign-ins. Tap the <b>key icon</b> above the keyboard to fill it in. You’ll stay signed in after that.</span></div>` : ''}
       <div class="or"><span>or use email</span></div>
       <input id="authEmail" type="email" autocomplete="email" placeholder="Email">
       <input id="authPass" type="password" autocomplete="${a.mode === 'create' ? 'new-password' : 'current-password'}" placeholder="Password">

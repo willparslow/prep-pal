@@ -268,7 +268,7 @@ section { display: flex; flex-direction: column; gap: 10px; }
 
 /* Sheets */
 .scrim { position: fixed; inset: 0; background: rgba(10, 18, 34, .5); z-index: 20; animation: fade .2s; }
-.sheet-body { position: fixed; left: 0; right: 0; bottom: 0; margin: 0 auto; max-width: 560px; max-height: 90vh; overflow-y: auto; overscroll-behavior: contain; background: #F8FAFC; border-radius: 28px 28px 0 0; padding: 10px 20px calc(24px + var(--safe-b)); z-index: 21; display: flex; flex-direction: column; gap: 14px; animation: up .25s cubic-bezier(.2,.8,.3,1); }
+.sheet-body { position: fixed; left: 0; right: 0; bottom: 0; margin: 0 auto; max-width: 560px; max-height: 90vh; max-height: 90dvh; overflow-y: auto; overscroll-behavior: contain; background: #F8FAFC; border-radius: 28px 28px 0 0; padding: 0 20px calc(24px + var(--safe-b)); z-index: 21; display: flex; flex-direction: column; gap: 14px; animation: up .25s cubic-bezier(.2,.8,.3,1); }
 @keyframes up { from { transform: translateY(40px); opacity: .4; } }
 @keyframes fade { from { opacity: 0; } }
 .grab { align-self: center; width: 36px; height: 4px; border-radius: 99px; background: #B3BCCB; flex: none; }
@@ -430,3 +430,11 @@ body.locked #toast { bottom: auto; top: calc(var(--safe-t) + 12px); }
 .iosnote { display: flex; gap: 10px; align-items: flex-start; background: var(--deep2); border-radius: 14px; padding: 12px 14px; font-size: 14px; line-height: 1.45; color: #C9D2E2; }
 .iosnote svg { flex: none; width: 20px; height: 20px; color: var(--aqua); margin-top: 1px; }
 .iosnote b { color: #F2F5FA; }
+
+/* Sheet top: drag handle + close button, stays put while the panel scrolls */
+.sh-top { position: sticky; top: 0; z-index: 2; margin: 0 -20px -8px; padding: 8px 12px 0; height: 52px; background: linear-gradient(#F8FAFC 75%, rgba(248,250,252,0)); display: flex; justify-content: center; align-items: flex-start; touch-action: none; }
+.sh-top .grab { margin-top: 4px; }
+.sh-x { position: absolute; right: 10px; top: 6px; width: 40px; height: 40px; border-radius: 99px; background: var(--soft); color: var(--ink2); display: grid; place-items: center; }
+.sh-x svg { width: 18px; height: 18px; stroke-width: 2.4; }
+.sheet-body .sh-head { padding-right: 36px; }
+.tour .tp { margin-top: 4px; }

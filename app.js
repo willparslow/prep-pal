@@ -905,7 +905,7 @@ function renderSheet() {
   if (!sh) { if ($sheet.innerHTML) { $sheet.innerHTML = ''; document.body.classList.remove('locked'); } return; }
   const prev = $sheet.querySelector('.sheet-body'); const top = prev && prev.dataset.type === sh.type + (sh.rid || '') ? prev.scrollTop : 0;
   const html = { recipe: sheetRecipe, change: sheetChange, ing: sheetIng, dislikes: sheetDislikes, extra: sheetExtra, newRecipe: sheetNewRecipe, split: sheetSplit, confirmReset: sheetConfirmReset, tour: sheetTour, help: sheetHelp, install: sheetInstall }[sh.type]?.(sh) || '';
-  $sheet.innerHTML = `<div class="scrim" data-a="closeSheet"></div><div class="sheet-body" role="dialog" aria-modal="true" data-type="${esc(sh.type + (sh.rid || ''))}"><div class="grab"></div>${html}</div>`;
+  $sheet.innerHTML = `<div class="scrim" data-a="closeSheet"></div><div class="sheet-body" role="dialog" aria-modal="true" data-type="${esc(sh.type + (sh.rid || ''))}"><div class="sh-top"><div class="grab" aria-hidden="true"></div><button class="sh-x" data-a="closeSheet" aria-label="Close">${I.x}</button></div>${html}</div>`;
   $sheet.querySelector('.sheet-body').scrollTop = top;
   document.body.classList.add('locked');
 }
@@ -994,6 +994,38 @@ document.addEventListener('change', (e) => {
     });
   }
 });
+// Drag a panel down to close it: from the handle, or anywhere once it's scrolled to the top
+let drag = null;
+function closeAnimated(b) {
+  b.style.transition = 'transform .2s ease-in'; b.style.transform = 'translateY(110%)';
+  setTimeout(() => A.closeSheet(), 180);
+}
+$sheet.addEventListener('touchstart', (e) => {
+  const b = e.target.closest('.sheet-body'); if (!b || e.touches.length !== 1) return;
+  const onTop = !!e.target.closest('.sh-top');
+  if (!onTop && (b.scrollTop > 0 || e.target.closest('input, textarea, select'))) return;
+  drag = { b, y: e.touches[0].clientY, dy: 0, onTop, active: false };
+}, { passive: true });
+$sheet.addEventListener('touchmove', (e) => {
+  if (!drag) return;
+  const dy = e.touches[0].clientY - drag.y;
+  if (!drag.active) {
+    if (dy < -4 || (!drag.onTop && drag.b.scrollTop > 0)) { drag = null; return; }   // scrolling up: leave it be
+    if (dy < 6) return;
+    drag.active = true; drag.b.style.transition = 'none';
+  }
+  e.preventDefault();
+  drag.dy = Math.max(0, dy);
+  drag.b.style.transform = `translateY(${drag.dy}px)`;
+}, { passive: false });
+const endDrag = () => {
+  if (!drag) return; const { b, dy, active } = drag; drag = null;
+  if (!active) return;
+  if (dy > Math.min(140, b.offsetHeight * 0.25)) closeAnimated(b);
+  else { b.style.transition = 'transform .2s'; b.style.transform = ''; }
+};
+$sheet.addEventListener('touchend', endDrag);
+$sheet.addEventListener('touchcancel', endDrag);
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && ui.sheet) { ui.sheet = null; render(); } });
 // A new day starts while the app is open (or it's reopened the next morning)
 let lastDay = todayKey();

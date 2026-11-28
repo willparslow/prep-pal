@@ -1,0 +1,979 @@
+import * as cfg from './firebase-config.js';
+import { RECIPES, SUBS, OFF_PLAN, SNACKS } from './recipes.js';
+
+/* ------------------------------------------------------------------ *
+ *  Prep Pal: a daily calorie target turned into breakfast, lunch and
+ *  dinner. Portions are sized to fit, the rest of the day resizes
+ *  around anything off-plan, and it nudges you towards variety.
+ *
+ *  Everything lives in ONE state object (S). It's saved on this phone
+ *  straight away (localStorage). With a Firebase config it also syncs
+ *  to users/{uid} in Firestore, so it follows you between devices.
+ *  With no config it runs on this phone only.
+ * ------------------------------------------------------------------ */
+
+const { firebaseConfig, FIREBASE_VERSION } = cfg;
+const $app = document.getElementById('app');
+const $tabbar = document.getElementById('tabbar');
+const $sheet = document.getElementById('sheet');
+const $toast = document.getElementById('toast');
+
+const SLOTS = ['b', 'l', 'd'];
+const SLOT = { b: 'Breakfast', l: 'Lunch', d: 'Dinner' };
+const SPLIT = { b: 25, l: 35, d: 40 };
+const AISLES = [['m', 'Meat and fish'], ['d', 'Dairy and eggs'], ['v', 'Fruit and veg'], ['b', 'Bread'], ['f', 'Freezer'], ['c', 'Cupboard']];
+
+const ls = {
+  get: (k) => { try { return localStorage.getItem(k); } catch { return null; } },
+  set: (k, v) => { try { localStorage.setItem(k, v); } catch {} },
+  del: (k) => { try { localStorage.removeItem(k); } catch {} },
+};
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const fmt = (n) => Math.round(n).toLocaleString('en-GB');
+const cap = (s) => s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
+const rid = () => Math.random().toString(36).slice(2, 9);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const listNames = (a) => a.length <= 1 ? (a[0] || '') : a.slice(0, -1).join(', ') + ' and ' + a[a.length - 1];
+const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+
+/* ---------------- dates ---------------- */
+const dkey = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const parseKey = (k) => { const [y, m, d] = k.split('-').map(Number); return new Date(y, m - 1, d); };
+const addDays = (k, n) => { const d = parseKey(k); d.setDate(d.getDate() + n); return dkey(d); };
+const diffDays = (a, b) => Math.round((parseKey(a) - parseKey(b)) / 864e5);
+const todayKey = () => dkey();
+const dow = (k, len = 'short') => parseKey(k).toLocaleDateString('en-GB', { weekday: len });
+const dnum = (k) => parseKey(k).getDate();
+const longDate = (k) => parseKey(k).toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' });
+
+/* ---------------- state ---------------- */
+function freshState() {
+  return {
+    v: 1, setup: false, updatedAt: 0,
+    target: 2500, on: { b: true, l: true, d: true }, split: { ...SPLIT },
+    regulars: [], dislikes: {}, blocked: {}, subs: {}, favs: {}, custom: {},
+    days: {}, shop: {}, shopFor: '',
+  };
+}
+function normalize(s) {
+  const f = freshState();
+  s = Object.assign(f, s || {});
+  for (const k of ['on', 'split']) s[k] = Object.assign({}, f[k], s[k]);
+  // Keep the last 90 days of history; older days aren't used for anything
+  const cutoff = addDays(todayKey(), -90);
+  for (const k of Object.keys(s.days)) if (k < cutoff) delete s.days[k];
+  return s;
+}
+
+let S = null;            // the state
+let store = null;        // local or firebase
+let user = null;         // { uid, email, name } when signed in
+let authScreen = null;   // { mode, error, busy } while signed out
+let sync = 'local';      // local | synced | saving | offline | error
+let gen = 0;             // bumped on every change: clears caches
+const ui = { tab: ls.get('pp.tab') || 'today', off: 0, sheet: null, q: '', filter: 'all', range: Number(ls.get('pp.range')) || 3, setupStep: 1 };
+
+function save(silent) {
+  S.updatedAt = Date.now();
+  gen++;
+  store.save(S);
+  if (!silent) render();
+}
+function day(k) {
+  S.days[k] ||= { plan: {}, mult: {}, multUser: {}, eaten: {}, rep: {}, extras: [], skip: {} };
+  const d = S.days[k];
+  d.plan ||= {}; d.mult ||= {}; d.multUser ||= {}; d.eaten ||= {}; d.rep ||= {}; d.extras ||= []; d.skip ||= {};
+  return d;
+}
+const peek = (k) => S.days[k] || null;
+
+/* ---------------- recipes, with this person's swaps ---------------- */
+let _em = null, _emGen = -1;
+function baseRecipes() { return RECIPES.concat(Object.values(S.custom || {})); }
+function eff(r) {
+  let kcal = r.kcal, p = r.p || 0, c = r.c || 0, f = r.f || 0, out = false;
+  const ing = (r.ing || []).map(([q, u, nm, cat]) => {
+    const key = r.id + '|' + nm; let choice = S.subs[key]; let auto = false;
+    if (choice == null && S.dislikes[nm]) { if (SUBS[nm]) { choice = SUBS[nm][0][0]; auto = true; } else out = true; }
+    const alt = choice && choice !== 'orig' && SUBS[nm] ? SUBS[nm].find((a) => a[0] === choice) : null;
+    if (alt) { kcal += alt[1]; p += alt[2]; c += alt[3]; f += alt[4]; return { q, u, nm: alt[0], cat, orig: nm, swapped: true, auto }; }
+    return { q, u, nm, cat, orig: nm, swapped: false };
+  });
+  return { ...r, kcal: Math.max(40, kcal), p: Math.max(0, p), c: Math.max(0, c), f: Math.max(0, f), ing, excluded: out || !!S.blocked[r.id] };
+}
+function effMap() {
+  if (_em && _emGen === gen) return _em;
+  _em = {}; for (const r of baseRecipes()) _em[r.id] = eff(r);
+  _emGen = gen; return _em;
+}
+const R = (id) => effMap()[id];
+const usable = (s) => Object.values(effMap()).filter((r) => r.s === s && !r.excluded);
+
+/* ---------------- history and variety ---------------- */
+let _hist = null, _histGen = -1;
+function history() {   // recipe id → sorted list of day keys it was eaten
+  if (_hist && _histGen === gen) return _hist;
+  _hist = {};
+  for (const [k, d] of Object.entries(S.days)) for (const s of SLOTS) if (d.eaten?.[s] && d.plan?.[s] && !d.rep?.[s]) (_hist[d.plan[s]] ||= []).push(k);
+  for (const a of Object.values(_hist)) a.sort();
+  _histGen = gen; return _hist;
+}
+/** How recently and how often a recipe was eaten, seen from day `k` (ignoring that day's own `slot`) */
+function stats(id, k, slot) {
+  let list = history()[id] || [];
+  if (slot && peek(k)?.eaten?.[slot] && peek(k)?.plan?.[slot] === id) { let gone = false; list = list.filter((x) => { if (!gone && x === k) { gone = true; return false; } return true; }); }
+  const before = list.filter((x) => x <= k);
+  const last = before.length ? diffDays(k, before[before.length - 1]) : null;
+  const n14 = before.filter((x) => diffDays(k, x) < 14).length;
+  return { last, n14 };
+}
+function nudge(id, k, slot) {
+  const { last, n14 } = stats(id, k, slot);
+  if (n14 >= 3) return { tone: 'warn', text: `Had ${n14}× in 2 weeks · try something else?`, long: `You’ve had this ${n14} times in the last two weeks.` };
+  if (last === 0) return { tone: 'warn', text: 'Already had today', long: 'You’ve already had this today.' };
+  if (last === 1) return { tone: 'warn', text: 'Had yesterday', long: 'You had this yesterday.' };
+  if (last == null) return { tone: 'new', text: 'New for you', long: 'You haven’t had this one yet.' };
+  if (last >= 21) return { tone: 'back', text: `Not had in ${Math.floor(last / 7)} weeks`, long: `You haven’t had this for ${Math.floor(last / 7)} weeks. Good time to bring it back.` };
+  return null;
+}
+function lastHad(id) {
+  const { last, n14 } = stats(id, todayKey());
+  if (last == null) return { t: 'Never had', cls: 'new' };
+  if (n14 >= 3) return { t: `Had ${n14}× in 2 weeks`, cls: 'warn' };
+  if (last === 0) return { t: 'Had today', cls: '' };
+  if (last === 1) return { t: 'Last had yesterday', cls: '' };
+  return { t: `Last had ${last} days ago`, cls: last >= 21 ? 'back' : '' };
+}
+/** How often a recipe is already planned within 3 days either side of `k` (not counting k/slot) */
+function plannedNear(id, k, slot) {
+  let n = 0;
+  for (let i = -3; i <= 3; i++) {
+    const kk = addDays(k, i); const d = peek(kk); if (!d) continue;
+    for (const s of SLOTS) if (!(i === 0 && s === slot) && d.plan?.[s] === id && !d.rep?.[s]) n++;
+  }
+  return n;
+}
+function score(r, s, k) {
+  const raw = baseBudget(s, k) / r.kcal;
+  let v = raw < 0.55 || raw > 2.4 ? -4 : -Math.abs(Math.log(raw)) * 1.2;
+  const { last, n14 } = stats(r.id, k, s);
+  if (last != null && last <= 2) v -= 5;
+  if (n14 >= 3) v -= 3; else if (n14 === 2) v -= 1;
+  if (last == null || last >= 21) v += 0.8;
+  v -= plannedNear(r.id, k, s) * (r.batch ? 0.6 : 2.5);
+  if (S.favs[r.id]) v += 0.7;
+  return v;
+}
+function pick(s, k, avoid = []) {
+  const pool = usable(s).filter((r) => !avoid.includes(r.id));
+  if (!pool.length) return usable(s)[0]?.id || null;
+  let best = null, bv = -Infinity;
+  for (const r of pool) { const v = score(r, s, k) + Math.random() * 1.3; if (v > bv) { bv = v; best = r.id; } }
+  return best;
+}
+/** Make sure today and the next 6 days have a recipe for every meal being planned */
+function ensurePlans() {
+  let changed = false;
+  for (let i = 0; i < 7; i++) {
+    const k = addDays(todayKey(), i); const d = day(k);
+    for (const s of SLOTS) {
+      if (!S.on[s] || d.rep[s] || d.eaten[s]) continue;
+      const cur = d.plan[s] && R(d.plan[s]);
+      if (!cur || cur.excluded) { d.plan[s] = pick(s, k); delete d.mult[s]; delete d.multUser[s]; changed = true; gen++; }
+    }
+  }
+  return changed;
+}
+
+/* ---------------- calories ---------------- */
+function regK(k) { const d = peek(k); return S.regulars.filter((g) => !d?.skip?.[g.id]).reduce((a, g) => a + g.kcal, 0); }
+function extrasK(k) { return (peek(k)?.extras || []).reduce((a, x) => a + x.kcal, 0); }
+function splitOf(s) { return Number(S.split[s]) || SPLIT[s]; }
+function baseBudget(s, k) { const tot = SLOTS.reduce((a, x) => a + splitOf(x), 0) || 100; return Math.round((S.target - regK(k)) * splitOf(s) / tot); }
+function autoMult(r, budget) { return clamp(Math.round((budget / r.kcal) * 10) / 10, 0.5, 2.5); }
+let _bc = {}, _bcGen = -1;
+/** What each still-to-eat meal on day k can have: the target, minus everyday items, extras and
+ *  anything already eaten or logged, shared out by the usual split. */
+function budgets(k) {
+  if (_bcGen !== gen) { _bc = {}; _bcGen = gen; }
+  if (_bc[k]) return _bc[k];
+  const d = peek(k) || { plan: {}, mult: {}, eaten: {}, rep: {} };
+  const tot = SLOTS.reduce((a, x) => a + splitOf(x), 0) || 100;
+  let used = regK(k) + extrasK(k); let off = 0; const open = [];
+  for (const s of SLOTS) {
+    if (!S.on[s]) { off += splitOf(s); continue; }
+    if (d.rep?.[s]) used += d.rep[s].kcal;
+    else if (d.eaten?.[s] && d.plan?.[s] && R(d.plan[s])) { const r = R(d.plan[s]); used += r.kcal * (d.mult?.[s] ?? autoMult(r, baseBudget(s, k))); }
+    else open.push(s);
+  }
+  const avail = S.target * (tot - off) / tot - used;
+  const wsum = open.reduce((a, s) => a + splitOf(s), 0) || 1;
+  const B = { open };
+  for (const s of SLOTS) B[s] = open.includes(s) ? Math.max(0, Math.round(avail * splitOf(s) / wsum)) : baseBudget(s, k);
+  _bc[k] = B; return B;
+}
+function multFor(k, s) {
+  const d = peek(k); const r = R(d?.plan?.[s]); if (!r) return 1;
+  return d.mult?.[s] ?? autoMult(r, budgets(k)[s]);
+}
+function mealInfo(k, s) {
+  const d = peek(k); if (!d) return null;
+  if (d.rep[s]) return { rep: d.rep[s], kcal: d.rep[s].kcal, p: 0, done: true };
+  const r = R(d.plan[s]); if (!r) return null;
+  const m = multFor(k, s);
+  return { r, m, kcal: Math.round(r.kcal * m), p: Math.round(r.p * m), c: Math.round(r.c * m), f: Math.round(r.f * m), done: !!d.eaten[s] };
+}
+function dayTotals(k) {
+  const isPastOrToday = k <= todayKey();
+  let planned = regK(k) + extrasK(k), eaten = extrasK(k) + (isPastOrToday ? regK(k) : 0), pPlan = 0, pEat = 0, open = 0;
+  for (const s of SLOTS) {
+    if (!S.on[s]) continue;
+    const mi = mealInfo(k, s); if (!mi) continue;
+    planned += mi.kcal; pPlan += mi.p;
+    if (mi.done) { eaten += mi.kcal; pEat += mi.p; } else open++;
+  }
+  return { planned, eaten, pPlan, pEat, open };
+}
+function qtyLabel(q, unit, m) {
+  let v = q * m;
+  if (unit === 'g' || unit === 'ml') { v = Math.max(5, Math.round(v / 5) * 5); return v >= 1000 ? `${(v / 1000).toFixed(v % 1000 ? 2 : 0).replace(/\.?0+$/, '')}${unit === 'g' ? 'kg' : 'l'}` : v + unit; }
+  if (unit === 'kg' || unit === 'l') return `${Math.round(v * 100) / 100}${unit}`;
+  v = Math.round(v * 4) / 4;
+  const whole = Math.floor(v), frac = v - whole;
+  const fs = frac === 0.25 ? '¼' : frac === 0.5 ? '½' : frac === 0.75 ? '¾' : '';
+  const s = `${whole || ''}${fs}` || '¼';
+  return unit ? `${s} ${unit}` : s;
+}
+const multLabel = (m) => `${Math.round(m * 100) / 100}×`;
+
+/* ---------------- actions ---------------- */
+let toastTimer = null;
+function toast(msg, ms = 2600) {
+  $toast.textContent = msg; $toast.classList.add('show');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => $toast.classList.remove('show'), ms);
+}
+function checkComplete(k) {
+  if (k !== todayKey()) return;
+  const t = dayTotals(k);
+  if (t.open === 0 && Math.abs(t.eaten - S.target) <= S.target * 0.1) toast('Day complete. Every meal done and you’re on target.', 3200);
+}
+function openMealsText(k, except) {
+  return budgets(k).open.filter((s) => s !== except).map((s) => SLOT[s].toLowerCase());
+}
+const A = {
+  tab(el) { ui.tab = el.dataset.tab; ls.set('pp.tab', ui.tab); ui.sheet = null; render(); scrollTo(0, 0); },
+  day(el) { ui.off = Number(el.dataset.off); render(); },
+  goDay(el) { ui.off = Number(el.dataset.off); ui.tab = 'today'; ls.set('pp.tab', 'today'); render(); scrollTo(0, 0); },
+  eat(el) {
+    const { k, s } = el.dataset; const d = day(k); const m = multFor(k, s);
+    d.eaten[s] = !d.eaten[s];
+    if (d.eaten[s]) { d.mult[s] = m; } else if (!d.multUser[s]) delete d.mult[s];
+    const mi = mealInfo(k, s);
+    if (ui.sheet?.type === 'recipe') ui.sheet = null;
+    save();
+    if (d.eaten[s]) { toast(`${SLOT[s]} logged · ${fmt(mi.kcal)} kcal`); checkComplete(k); }
+  },
+  open(el) { ui.sheet = { type: 'recipe', rid: el.dataset.rid, k: el.dataset.k || null, s: el.dataset.s || null, m: 1, addOff: ui.off }; render(); },
+  change(el) { ui.sheet = { type: 'change', k: el.dataset.k, s: el.dataset.s, custom: 500, more: 6 }; render(); },
+  closeSheet() { ui.sheet = null; render(); },
+  portion(el) {
+    const sh = ui.sheet; const step = Number(el.dataset.step);
+    if (sh.k && sh.s) { const d = day(sh.k); d.mult[sh.s] = clamp(Math.round((multFor(sh.k, sh.s) + step) * 4) / 4, 0.25, 4); d.multUser[sh.s] = true; save(); }
+    else { sh.m = clamp(Math.round((sh.m + step) * 4) / 4, 0.25, 4); render(); }
+  },
+  portionAuto() { const sh = ui.sheet; const d = day(sh.k); delete d.mult[sh.s]; delete d.multUser[sh.s]; save(); },
+  logOff(el) {
+    const { k, s } = ui.sheet; const name = el.dataset.name; const kcal = Number(el.dataset.kcal);
+    const d = day(k); d.rep[s] = { name, kcal }; delete d.eaten[s]; delete d.mult[s]; delete d.multUser[s];
+    ui.sheet = null; save();
+    const others = openMealsText(k);
+    toast(others.length ? `${cap(listNames(others))} resized to keep you on ${fmt(S.target)}` : `${name} logged`);
+    checkComplete(k);
+  },
+  logCustom() {
+    const name = ($sheet.querySelector('#offName')?.value || '').trim() || 'Something else';
+    const kcal = Number($sheet.querySelector('#offKcal')?.value);
+    if (!(kcal >= 0)) return toast('Pop in roughly how many calories');
+    A.logOff({ dataset: { name, kcal } });
+  },
+  undoRep(el) { const { k, s } = el.dataset; delete day(k).rep[s]; save(); },
+  pickRecipe(el) {
+    const { k, s } = ui.sheet; const d = day(k);
+    d.plan[s] = el.dataset.rid; delete d.mult[s]; delete d.multUser[s]; delete d.eaten[s]; delete d.rep[s];
+    ui.sheet = null; save(); toast(`Swapped in ${R(el.dataset.rid).name}`);
+  },
+  moreOptions() { ui.sheet.more += 6; render(); },
+  fav(el) { const id = el.dataset.rid; S.favs[id] = !S.favs[id]; if (!S.favs[id]) delete S.favs[id]; save(); },
+  block(el) {
+    const id = el.dataset.rid; S.blocked[id] = true; ui.sheet = null;
+    ensurePlans(); save();
+    toast(`Got it. We won’t suggest ${R(id).name.toLowerCase()} again`);
+  },
+  unblock(el) { delete S.blocked[el.dataset.rid]; save(); },
+  ingOpen(el) { ui.sheet = { ...ui.sheet, type: 'ing', back: { ...ui.sheet }, ing: el.dataset.ing }; render(); },
+  ingBack() { ui.sheet = ui.sheet.back; render(); },
+  ingPick(el) {
+    const sh = ui.sheet; const key = sh.rid + '|' + sh.ing; S.subs[key] = el.dataset.alt;
+    ui.sheet = sh.back; save();
+    if (el.dataset.alt !== 'orig') toast(`Using ${el.dataset.alt} instead`);
+  },
+  dislike(el) {
+    const nm = el.dataset.ing; S.dislikes[nm] = !S.dislikes[nm]; if (!S.dislikes[nm]) delete S.dislikes[nm];
+    for (const k of Object.keys(S.subs)) if (k.endsWith('|' + nm)) delete S.subs[k];
+    gen++; ensurePlans(); save();
+    if (S.dislikes[nm]) toast(SUBS[nm] ? `Noted. ${cap(SUBS[nm][0][0])} will be used instead` : 'Noted. Recipes that need it won’t be suggested');
+  },
+  openDislikes() { ui.sheet = { type: 'dislikes' }; render(); },
+  addToPlan(el) {
+    const sh = ui.sheet; const r = R(sh.rid); const k = addDays(todayKey(), sh.addOff || 0); const d = day(k);
+    if (!S.on[r.s]) S.on[r.s] = true;
+    d.plan[r.s] = r.id; delete d.mult[r.s]; delete d.multUser[r.s]; delete d.eaten[r.s]; delete d.rep[r.s];
+    ui.sheet = null; ui.tab = 'today'; ui.off = sh.addOff || 0; save(); scrollTo(0, 0);
+    toast(`Added to ${sh.addOff ? dow(k, 'long') + '’s' : 'today’s'} ${SLOT[r.s].toLowerCase()}`);
+  },
+  addOff(el) { ui.sheet.addOff = Number(el.dataset.off); render(); },
+  extra(el) { ui.sheet = { type: 'extra', mode: el.dataset.mode || 'extra', k: addDays(todayKey(), ui.off) }; render(); },
+  addExtra(el) {
+    const sh = ui.sheet; const name = el.dataset.name; const kcal = Number(el.dataset.kcal);
+    if (sh.mode === 'regular') { S.regulars.push({ id: rid(), name, kcal }); ui.sheet = null; save(); toast(`${name} added to every day`); return; }
+    day(sh.k).extras.push({ id: rid(), name, kcal }); ui.sheet = null; save();
+    const others = openMealsText(sh.k); toast(others.length ? `${name} logged · ${listNames(others)} resized` : `${name} logged`);
+  },
+  addExtraCustom() {
+    const name = ($sheet.querySelector('#exName')?.value || '').trim();
+    const kcal = Number($sheet.querySelector('#exKcal')?.value);
+    if (!name) return toast('Give it a name');
+    if (!(kcal >= 0)) return toast('Pop in roughly how many calories');
+    A.addExtra({ dataset: { name, kcal } });
+  },
+  delExtra(el) { const d = day(el.dataset.k); d.extras = d.extras.filter((x) => x.id !== el.dataset.id); save(); },
+  skipReg(el) { const d = day(el.dataset.k); d.skip[el.dataset.id] = !d.skip[el.dataset.id]; if (!d.skip[el.dataset.id]) delete d.skip[el.dataset.id]; save(); },
+  delReg(el) { S.regulars = S.regulars.filter((g) => g.id !== el.dataset.id); save(); },
+  target(el) { setTarget(S.target + Number(el.dataset.step)); },
+  preset(el) { setTarget(Number(el.dataset.t)); },
+  meal(el) {
+    const s = el.dataset.s; const on = { ...S.on, [s]: !S.on[s] };
+    if (!on.b && !on.l && !on.d) return toast('Plan at least one meal');
+    S.on = on; gen++; ensurePlans(); save();
+  },
+  filter(el) { ui.filter = el.dataset.f; render(); },
+  range(el) { ui.range = Number(el.dataset.n); ls.set('pp.range', ui.range); render(); },
+  shop(el) { const key = el.dataset.key; S.shop[key] = !S.shop[key]; if (!S.shop[key]) delete S.shop[key]; save(); },
+  clearShop() { S.shop = {}; save(); },
+  async shareShop() {
+    const text = shoppingText();
+    try {
+      if (navigator.share) await navigator.share({ title: 'Prep Pal shopping list', text });
+      else { await navigator.clipboard.writeText(text); toast('Shopping list copied'); }
+    } catch { /* cancelled */ }
+  },
+  newRecipe() { ui.sheet = { type: 'newRecipe', s: 'd' }; render(); },
+  newSlot(el) { readNewRecipe(); ui.sheet.s = el.dataset.s; render(); },
+  saveRecipe() {
+    const f = readNewRecipe();
+    if (!f.name) return toast('Give the recipe a name');
+    if (!(f.kcal > 0)) return toast('Add the calories for one portion');
+    const id = 'u-' + rid();
+    const ing = f.ingText.split('\n').map((x) => x.trim()).filter(Boolean).map(parseIng);
+    const steps = f.stepText.split('\n').map((x) => x.replace(/^\d+[.)]\s*/, '').trim()).filter(Boolean);
+    S.custom[id] = { id, s: ui.sheet.s, name: f.name, kcal: f.kcal, p: f.p || 0, c: f.c || 0, f: f.f || 0, mins: f.mins || 20, batch: f.batch, ing, steps, mine: true };
+    ui.sheet = { type: 'recipe', rid: id, k: null, s: null, m: 1, addOff: 0 };
+    save(); toast('Recipe added');
+  },
+  delRecipe(el) {
+    const id = el.dataset.rid; delete S.custom[id]; delete S.favs[id];
+    for (const d of Object.values(S.days)) for (const s of SLOTS) if (d.plan?.[s] === id && !d.eaten?.[s]) delete d.plan[s];
+    ui.sheet = null; gen++; ensurePlans(); save(); toast('Recipe deleted');
+  },
+  setupNext() {
+    if (ui.setupStep === 1) { ui.setupStep = 2; render(); return; }
+    S.setup = true; ui.setupStep = 1; gen++; ensurePlans(); save(); toast('Your week is planned');
+  },
+  setupBack() { ui.setupStep = 1; render(); },
+  splitInfo() { ui.sheet = { type: 'split' }; render(); },
+  export() {
+    const blob = new Blob([JSON.stringify(S, null, 1)], { type: 'application/json' });
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `prep-pal-backup-${todayKey()}.json`; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  },
+  import() { document.getElementById('importFile').click(); },
+  reset() { ui.sheet = { type: 'confirmReset' }; render(); },
+  doReset() { const keep = { setup: false }; S = normalize(keep); ui.sheet = null; ui.tab = 'today'; save(); },
+  signOut() { store.signOut?.(); },
+  google: () => authDo(() => store.google()),
+  authMode(el) { authScreen = { mode: el.dataset.mode, error: '' }; render(); },
+  emailAuth() {
+    const e = document.getElementById('authEmail').value.trim(); const p = document.getElementById('authPass').value;
+    if (!e || !p) { authScreen.error = 'Enter your email and a password.'; return render(); }
+    authDo(() => authScreen.mode === 'create' ? store.signUp(e, p) : store.signIn(e, p));
+  },
+  async resetPass() {
+    const e = document.getElementById('authEmail').value.trim();
+    if (!e) { authScreen.error = 'Type your email first, then tap this again.'; return render(); }
+    try { await store.reset(e); authScreen.error = ''; toast('Password reset email sent'); } catch (err) { authScreen.error = authMsg(err); render(); }
+  },
+};
+function setTarget(t) {
+  S.target = clamp(Math.round(t / 10) * 10, 1000, 6000);
+  for (let i = 0; i < 7; i++) { const d = peek(addDays(todayKey(), i)); if (d) for (const s of SLOTS) if (!d.eaten[s] && !d.multUser[s]) delete d.mult[s]; }
+  save();
+}
+function readNewRecipe() {
+  const v = (id) => $sheet.querySelector('#' + id)?.value ?? '';
+  const n = (id) => Number(v(id)) || 0;
+  const f = { name: v('nrName').trim(), kcal: n('nrKcal'), p: n('nrP'), c: n('nrC'), f: n('nrF'), mins: n('nrMins'), batch: !!$sheet.querySelector('#nrBatch')?.checked, ingText: v('nrIng'), stepText: v('nrSteps') };
+  ui.sheet.form = f; return f;
+}
+function parseIng(line) {
+  const m = line.match(/^\s*(\d+(?:[.,]\d+)?|½|¼|¾)\s*(g|kg|ml|l|tsp|tbsp)?\b\s*(.+)$/i);
+  if (!m) return [1, '', line, 'c'];
+  const q = { '½': 0.5, '¼': 0.25, '¾': 0.75 }[m[1]] ?? Number(m[1].replace(',', '.'));
+  const name = m[3].replace(/^of\s+/i, '').trim();
+  const lc = name.toLowerCase();
+  const cat = /chicken|beef|pork|lamb|turkey|mince|steak|bacon|sausage|ham|salmon|cod|fish|prawn|tuna/.test(lc) ? 'm'
+    : /milk|yogurt|yoghurt|cheese|cheddar|feta|egg|butter|cream/.test(lc) ? 'd'
+      : /bread|wrap|tortilla|pitta|bagel|roll|bun|muffin/.test(lc) ? 'b'
+        : /onion|pepper|carrot|potato|tomato|spinach|broccoli|lettuce|cucumber|courgette|berries|banana|apple|lemon|lime|avocado|garlic|mushroom|beans? \(green\)|green beans|pak choi/.test(lc) ? 'v' : 'c';
+  return [q, (m[2] || '').toLowerCase(), name, cat];
+}
+
+/* ---------------- shopping ---------------- */
+function shoppingFor(n) {
+  const agg = {}; const batch = {};
+  for (let i = 0; i < n; i++) {
+    const k = addDays(todayKey(), i); const d = peek(k); if (!d) continue;
+    for (const s of SLOTS) {
+      if (!S.on[s] || d.eaten[s] || d.rep[s]) continue;
+      const mi = mealInfo(k, s); if (!mi?.r) continue;
+      if (mi.r.batch) { const b = (batch[mi.r.id] ||= { r: mi.r, n: 0, days: [] }); b.n++; b.days.push(i === 0 ? 'Today' : dow(k)); }
+      for (const ig of mi.r.ing) { const key = ig.nm + '|' + ig.u; const a = (agg[key] ||= { key, nm: ig.nm, u: ig.u, cat: ig.cat || 'c', q: 0 }); a.q += ig.q * mi.m; }
+    }
+  }
+  return { items: Object.values(agg), batch: Object.values(batch).filter((b) => b.n >= 2) };
+}
+function shoppingText() {
+  const { items } = shoppingFor(ui.range);
+  return AISLES.map(([c, name]) => {
+    const list = items.filter((a) => a.cat === c && !S.shop[a.key]).sort((a, b) => a.nm.localeCompare(b.nm));
+    return list.length ? `${name}\n` + list.map((a) => `- ${cap(a.nm)} (${qtyLabel(a.q, a.u, 1)})`).join('\n') : '';
+  }).filter(Boolean).join('\n\n');
+}
+
+/* ---------------- icons ---------------- */
+const I = {
+  logo: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-4-6.93"/><path d="M8.5 12l2.5 2.5L20 5.5"/></svg>',
+  today: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15.5" rx="3"/><path d="M3.5 10h17M8 3v4M16 3v4M9 15l2 2 4-4"/></svg>',
+  prep: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="4.5" width="14" height="16.5" rx="2.5"/><path d="M9 3h6v3H9zM8.5 11h7M8.5 15h5"/></svg>',
+  book: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5C6.5 4.5 9.5 4.5 12 6c2.5-1.5 5.5-1.5 8-.5v13c-2.5-1-5.5-1-8 .5-2.5-1.5-5.5-1.5-8-.5z"/><path d="M12 6v13"/></svg>',
+  me: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8.5" r="3.8"/><path d="M4.5 20c1.2-3.6 4-5.5 7.5-5.5s6.3 1.9 7.5 5.5"/></svg>',
+  check: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
+  circle: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/></svg>',
+  swap: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h13l-3.5-3.5"/><path d="M20 16H7l3.5 3.5"/></svg>',
+  flame: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3c1 3.5 5 5.5 5 10a5 5 0 0 1-10 0c0-2.5 1.5-4 2.5-5 0 2 1 3 2 3 0-3-1.5-5.5.5-8z"/></svg>',
+  clock: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>',
+  plus: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>',
+  minus: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/></svg>',
+  x: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+  star: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8L3.5 9.7l5.9-.9z"/></svg>',
+  search: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4-4"/></svg>',
+  repeat: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 0 1 13.7-5.6L20 8.5"/><path d="M20 4v4.5h-4.5"/><path d="M20 12a8 8 0 0 1-13.7 5.6L4 15.5"/><path d="M4 20v-4.5h4.5"/></svg>',
+  sliders: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>',
+  shield: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M8.5 12l2.5 2.5 4.5-5"/></svg>',
+  back: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>',
+  thumb: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 14V4M7 14l3.5 6c1.5 0 2.5-1 2.5-2.5V15h5.2a2 2 0 0 0 2-2.3l-1.2-6.5A2 2 0 0 0 17 4.5H7"/></svg>',
+  share: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4M8 8l4-4 4 4"/><path d="M5 13v5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5"/></svg>',
+};
+const chip = (n) => n ? `<span class="nudge ${n.tone}">${esc(n.text)}</span>` : '';
+
+/* ---------------- views ---------------- */
+function header() {
+  const label = { local: 'On this phone', synced: 'Synced', saving: 'Saving…', offline: 'Offline · saved here', error: 'Not syncing' }[sync] || '';
+  return `<header class="top">
+    <div class="brand"><span class="logo">${I.logo}</span><b>PREP PAL</b></div>
+    <span class="sync ${sync}">${esc(label)}</span>
+  </header>`;
+}
+
+function viewToday() {
+  const k = addDays(todayKey(), ui.off); const d = day(k); const isToday = ui.off === 0;
+  const t = dayTotals(k); const B = budgets(k);
+  const C = 2 * Math.PI * 54;
+  const eF = clamp(t.eaten / S.target, 0, 1), pF = clamp(t.planned / S.target, 0, 1);
+  const left = S.target - t.eaten;
+  const chips = Array.from({ length: 7 }, (_, i) => {
+    const kk = addDays(todayKey(), i);
+    return `<button class="daychip${i === ui.off ? ' on' : ''}" data-a="day" data-off="${i}" aria-label="${esc(longDate(kk))}"><span>${esc(dow(kk).toUpperCase())}</span><b>${dnum(kk)}</b></button>`;
+  }).join('');
+  const title = isToday ? 'Today' : ui.off === 1 ? 'Tomorrow' : esc(dow(k, 'long') + ' ' + dnum(k));
+  const anyRep = SLOTS.some((s) => S.on[s] && d.rep[s]);
+  const openNames = B.open.map((s) => SLOT[s].toLowerCase());
+  const rebalanced = B.open.length && (extrasK(k) > 0 || anyRep);
+  const complete = t.open === 0 && SLOTS.some((s) => S.on[s]) && Math.abs(t.eaten - S.target) <= S.target * 0.1;
+
+  const meals = SLOTS.filter((s) => S.on[s]).map((s) => {
+    const mi = mealInfo(k, s);
+    if (!mi) return `<div class="meal"><div class="slot">${SLOT[s].toUpperCase()}</div><p class="muted">No recipes fit your preferences for this meal. Add one of your own in Recipes.</p></div>`;
+    if (mi.rep) return `<div class="meal done">
+      <div class="row"><span class="slot">${SLOT[s].toUpperCase()}</span><span class="pill grey">Off plan</span></div>
+      <div class="name">${esc(mi.rep.name)}</div>
+      <div class="meta">${fmt(mi.kcal)} kcal logged · the rest of the day has been resized</div>
+      <button class="btn outline small" data-a="undoRep" data-k="${k}" data-s="${s}">Undo, back to the plan</button>
+    </div>`;
+    const n = nudge(mi.r.id, k, s);
+    return `<div class="meal${mi.done ? ' done' : ''}">
+      <button class="meal-main" data-a="open" data-rid="${mi.r.id}" data-k="${k}" data-s="${s}">
+        <div class="row"><span class="slot">${SLOT[s].toUpperCase()}</span>${mi.m !== 1 ? `<span class="pill">${multLabel(mi.m)} portion</span>` : ''}</div>
+        <div class="name">${esc(mi.r.name)}</div>
+        <div class="meta"><span>${I.flame}${fmt(mi.kcal)} kcal</span><span>${mi.p}g protein</span><span>${I.clock}${mi.r.mins} min</span></div>
+        ${mi.done ? '' : chip(n)}
+      </button>
+      <div class="actions">
+        <button class="btn ${mi.done ? 'primary' : 'tonal'} grow" data-a="eat" data-k="${k}" data-s="${s}">${mi.done ? I.check + 'Eaten' : I.circle + (isToday ? 'Mark eaten' : 'Mark eaten')}</button>
+        ${mi.done ? '' : `<button class="btn outline" data-a="change" data-k="${k}" data-s="${s}">${I.swap}Change</button>`}
+      </div>
+    </div>`;
+  }).join('');
+  const free = SLOTS.filter((s) => !S.on[s]).map((s) => `<div class="free"><div><div class="slot muted">${SLOT[s].toUpperCase()}</div><div>Not planned · ${fmt(baseBudget(s, k))} kcal yours to use</div></div><button class="btn soft small" data-a="extra" data-mode="extra">Log it</button></div>`).join('');
+
+  const regs = S.regulars.map((g) => {
+    const skipped = !!d.skip[g.id];
+    return `<div class="li${skipped ? ' skipped' : ''}"><span class="ico">${I.repeat}</span><div class="grow"><b>${esc(g.name)}</b><small>${skipped ? (isToday ? 'Skipped today' : 'Skipped this day') : isToday ? 'Every day · logged for you' : 'Every day'}</small></div><span class="kc">${g.kcal} kcal</span><button class="btn soft tiny" data-a="skipReg" data-k="${k}" data-id="${g.id}">${skipped ? 'Undo' : isToday ? 'Not today' : 'Skip'}</button></div>`;
+  }).join('');
+  const extras = d.extras.map((x) => `<div class="li"><div class="grow"><b>${esc(x.name)}</b></div><span class="kc">${x.kcal} kcal</span><button class="iconbtn" data-a="delExtra" data-k="${k}" data-id="${x.id}" aria-label="Remove ${esc(x.name)}">${I.x}</button></div>`).join('');
+
+  return `<div class="view">
+    <div class="titlebar"><h1>${title}</h1>${isToday ? `<span class="muted">${esc(longDate(k))}</span>` : ''}</div>
+    <div class="days" role="tablist">${chips}</div>
+    <section class="hero">
+      <div class="ring">
+        <svg viewBox="0 0 124 124" aria-hidden="true"><circle cx="62" cy="62" r="54" class="track"/><circle cx="62" cy="62" r="54" class="plan" style="stroke-dasharray:${(pF * C).toFixed(1)} ${C.toFixed(1)}"/><circle cx="62" cy="62" r="54" class="eat${t.eaten > S.target * 1.1 ? ' over' : ''}" style="stroke-dasharray:${(eF * C).toFixed(1)} ${C.toFixed(1)}"/></svg>
+        <div class="ring-in"><b>${fmt(t.eaten)}</b><small>of ${fmt(S.target)} kcal</small></div>
+      </div>
+      <div class="hero-side">
+        <div><span class="cap">${left >= 0 ? (isToday ? 'LEFT TODAY' : 'LEFT THIS DAY') : 'OVER'}</span><b class="big">${fmt(Math.abs(left))} kcal</b></div>
+        <div class="pbar"><div class="row"><span>Protein</span><span>${t.pEat} of ${t.pPlan}g</span></div><i><em style="width:${t.pPlan ? Math.round(t.pEat / t.pPlan * 100) : 0}%"></em></i></div>
+        <small>Plan comes to ${fmt(t.planned)} kcal</small>
+      </div>
+    </section>
+    ${complete ? `<div class="banner good">${I.shield}<div><b>Day complete</b><span>Every meal done and you’re on target.</span></div></div>` : ''}
+    ${rebalanced ? `<div class="banner info">${I.sliders}<span>${esc(cap(listNames(openNames)))} ${openNames.length === 1 ? 'has' : 'have'} been resized around what you’ve had, so you still land on ${fmt(S.target)}.</span></div>` : ''}
+    <section>
+      <div class="sec"><h2>THE PLAN</h2><span>${fmt(t.planned)} kcal planned</span></div>
+      ${meals}${free}
+    </section>
+    <section>
+      <div class="sec"><h2>EXTRAS</h2></div>
+      <div class="card list">${regs}${extras}
+        <button class="addrow" data-a="extra" data-mode="extra">${I.plus}Log a snack or drink</button>
+      </div>
+      ${!S.regulars.length && isToday ? '<p class="hint">Have the same thing every day, like a morning latte? Add it under Me → Every day and it’s logged for you.</p>' : ''}
+    </section>
+  </div>`;
+}
+
+function viewPrep() {
+  const { items, batch } = shoppingFor(ui.range);
+  let total = 0, got = 0;
+  const groups = AISLES.map(([c, name]) => {
+    const list = items.filter((a) => a.cat === c).sort((a, b) => a.nm.localeCompare(b.nm));
+    if (!list.length) return '';
+    return `<div class="card list"><div class="aisle">${name}</div>${list.map((a) => {
+      const on = !!S.shop[a.key]; total++; if (on) got++;
+      return `<button class="tick${on ? ' on' : ''}" data-a="shop" data-key="${esc(a.key)}"><span class="box">${I.check}</span><span class="grow">${esc(cap(a.nm))}</span><span class="kc">${esc(qtyLabel(a.q, a.u, 1))}</span></button>`;
+    }).join('')}</div>`;
+  }).join('');
+  const week = Array.from({ length: 7 }, (_, i) => {
+    const k = addDays(todayKey(), i); const t = dayTotals(k);
+    const names = SLOTS.filter((s) => S.on[s]).map((s) => { const mi = mealInfo(k, s); return mi?.rep ? mi.rep.name : mi?.r ? mi.r.name.split(' with ')[0].split(',')[0] : '–'; });
+    return `<button class="weekrow" data-a="goDay" data-off="${i}"><div class="wd"><small>${esc(dow(k).toUpperCase())}</small><b>${dnum(k)}</b></div><div class="grow ell">${esc(names.join(' · '))}</div><span class="kc">${fmt(t.planned)}</span></button>`;
+  }).join('');
+  return `<div class="view">
+    <div class="titlebar"><h1>Prep</h1><span class="muted">Cook ahead, shop once.</span></div>
+    <div class="seg">${[[3, 'Next 3 days'], [7, 'Full week']].map(([n, l]) => `<button class="${ui.range === n ? 'on' : ''}" data-a="range" data-n="${n}">${l}</button>`).join('')}</div>
+    ${batch.length ? `<section class="hero col"><span class="cap">BATCH COOK</span>${batch.map((b) => `<button class="batchrow" data-a="open" data-rid="${b.r.id}"><div class="grow"><b>${esc(b.r.name)}</b><small>${esc(b.days.join(', '))}</small></div><span class="count">${plural(b.n, 'portion')}</span></button>`).join('')}<small>Cook these in one go and box them up.</small></section>` : ''}
+    <section>
+      <div class="sec"><h2>SHOPPING LIST</h2><span>${got} of ${total} got</span></div>
+      ${groups || '<p class="hint">Nothing to buy: everything in this range is already eaten or logged.</p>'}
+      ${total ? `<div class="row gap"><button class="btn outline grow" data-a="shareShop">${I.share}Share list</button>${got ? '<button class="btn soft" data-a="clearShop">Clear ticks</button>' : ''}</div>` : ''}
+    </section>
+    <section>
+      <div class="sec"><h2>THE WEEK</h2><span>kcal</span></div>
+      <div class="card list">${week}</div>
+    </section>
+  </div>`;
+}
+
+function libraryList() {
+  const q = ui.q.trim().toLowerCase();
+  const all = Object.values(effMap());
+  const hidden = all.filter((r) => r.excluded).length;
+  const list = all.filter((r) => !r.excluded)
+    .filter((r) => ui.filter === 'all' || (ui.filter === 'fav' ? S.favs[r.id] : ui.filter === 'mine' ? r.mine : r.s === ui.filter))
+    .filter((r) => !q || r.name.toLowerCase().includes(q) || r.ing.some((i) => i.nm.toLowerCase().includes(q)))
+    .sort((a, b) => SLOTS.indexOf(a.s) - SLOTS.indexOf(b.s) || a.name.localeCompare(b.name));
+  const cards = list.map((r) => {
+    const lh = lastHad(r.id);
+    return `<div class="rcard"><button class="rmain" data-a="open" data-rid="${r.id}">
+      <span class="slot">${SLOT[r.s].toUpperCase()}${r.mine ? ' · YOURS' : ''}</span><b>${esc(r.name)}</b>
+      <small>${fmt(r.kcal)} kcal · ${r.p}g protein · ${r.mins} min${r.batch ? ' · Batch' : ''}</small>
+      <small class="last ${lh.cls}">${esc(lh.t)}</small></button>
+      <button class="star${S.favs[r.id] ? ' on' : ''}" data-a="fav" data-rid="${r.id}" aria-label="${S.favs[r.id] ? 'Remove from saved' : 'Save'}">${I.star}</button></div>`;
+  }).join('');
+  return (cards || '<p class="hint">Nothing matches. Try another word, or add your own recipe.</p>')
+    + (hidden ? `<p class="hint">${plural(hidden, 'recipe')} hidden by your food preferences. Change them under Me.</p>` : '');
+}
+function viewRecipes() {
+  const n = Object.values(effMap()).filter((r) => !r.excluded).length;
+  return `<div class="view">
+    <div class="titlebar"><h1>Recipes</h1><span class="muted">${n} that suit you</span></div>
+    <label class="search">${I.search}<span class="sr">Search recipes</span><input id="q" type="search" placeholder="Search chicken, oats, curry…" value="${esc(ui.q)}" autocomplete="off"></label>
+    <div class="filters">${[['all', 'All'], ['b', 'Breakfast'], ['l', 'Lunch'], ['d', 'Dinner'], ['fav', 'Saved'], ['mine', 'Yours']].map(([f, l]) => `<button class="${ui.filter === f ? 'on' : ''}" data-a="filter" data-f="${f}">${l}</button>`).join('')}</div>
+    <div id="lib" class="stack">${libraryList()}</div>
+    <button class="fab" data-a="newRecipe">${I.plus}Add a recipe</button>
+  </div>`;
+}
+
+function viewMe() {
+  const days7 = Array.from({ length: 7 }, (_, i) => addDays(todayKey(), i - 6));
+  const vals = days7.map((k) => dayTotals(k).eaten);
+  const maxV = Math.max(S.target * 1.2, ...vals);
+  const onT = vals.slice(0, 6).filter((v) => Math.abs(v - S.target) <= S.target * 0.1).length;
+  const tracked = vals.slice(0, 6).filter((v) => v > 0).length;
+  const bars = days7.map((k, i) => {
+    const v = vals[i]; const ok = v && Math.abs(v - S.target) <= S.target * 0.1;
+    return `<div class="bar"><i class="${i === 6 ? 'now' : ok ? 'ok' : v ? 'off' : 'none'}" style="height:${Math.max(4, Math.round(v / maxV * 110))}px" title="${fmt(v)} kcal"></i><small>${i === 6 ? 'TODAY' : esc(dow(k).toUpperCase())}</small></div>`;
+  }).join('');
+  const dislikes = Object.keys(S.dislikes).filter((x) => S.dislikes[x]);
+  const blocked = Object.keys(S.blocked).filter((x) => S.blocked[x] && R(x));
+  return `<div class="view">
+    <div class="titlebar"><h1>Me</h1></div>
+    <section class="card pad">
+      <span class="cap blue">DAILY CALORIES</span>
+      <div class="stepper big"><button class="sq" data-a="target" data-step="-50" aria-label="50 fewer">${I.minus}</button><div><b>${fmt(S.target)}</b><small>kcal a day</small></div><button class="sq" data-a="target" data-step="50" aria-label="50 more">${I.plus}</button></div>
+      <hr><span class="cap blue">MEALS TO PLAN</span>
+      ${SLOTS.map((s) => `<button class="toggle${S.on[s] ? ' on' : ''}" data-a="meal" data-s="${s}" aria-pressed="${S.on[s]}"><span class="box">${I.check}</span><span class="grow">${SLOT[s]}</span><span class="kc">${fmt(baseBudget(s, todayKey()))} kcal</span></button>`).join('')}
+      <button class="link" data-a="splitInfo">Change how the day is split</button>
+    </section>
+    <section class="card pad">
+      <span class="cap blue">EVERY DAY</span>
+      <p class="muted">Things you have daily. They’re logged for you each morning and your meals are sized around them.</p>
+      ${S.regulars.map((g) => `<div class="li tint"><span class="grow"><b>${esc(g.name)}</b></span><span class="kc">${g.kcal} kcal</span><button class="iconbtn" data-a="delReg" data-id="${g.id}" aria-label="Remove ${esc(g.name)}">${I.x}</button></div>`).join('')}
+      <button class="btn dashed" data-a="extra" data-mode="regular">${I.plus}Add an everyday item</button>
+    </section>
+    <section class="card pad">
+      <span class="cap blue">FOOD PREFERENCES</span>
+      <p class="muted">Foods you don’t like are swapped out of recipes where there’s a good alternative. Otherwise those recipes aren’t suggested. You can also tap any ingredient in a recipe to swap it.</p>
+      <div class="chips">${dislikes.map((nm) => `<button class="xchip" data-a="dislike" data-ing="${esc(nm)}" aria-label="Remove ${esc(nm)}">${esc(niceIng(nm))}${I.x}</button>`).join('')}<button class="chip-add" data-a="openDislikes">+ Add a food</button></div>
+      ${blocked.length ? `<hr><small class="muted b">Recipes you’ve said aren’t for you</small>${blocked.map((id) => `<div class="li"><span class="grow">${esc(R(id).name)}</span><button class="btn soft tiny" data-a="unblock" data-rid="${id}">Show again</button></div>`).join('')}` : ''}
+    </section>
+    <section class="card pad">
+      <div class="row"><span class="cap blue">LAST 7 DAYS</span><small class="muted b">${tracked ? `${onT} of ${tracked} days on target` : 'Tick off meals to see this fill up'}</small></div>
+      <div class="chart"><div class="target" style="bottom:${Math.round(S.target / maxV * 110) + 22}px"></div>${bars}</div>
+      <small class="muted">Dashed line is your target. Navy bars landed within 10% of it.</small>
+    </section>
+    <section class="card list">
+      ${user ? `<div class="li"><div class="grow"><b>Signed in</b><small>${esc(user.email || '')} · syncs across your devices</small></div><button class="btn soft tiny" data-a="signOut">Sign out</button></div>` : `<div class="li"><div class="grow"><b>Saved on this phone</b><small>Set up Firebase (see SETUP.md) to sync between devices</small></div></div>`}
+      <button class="li" data-a="export"><span class="grow"><b>Back up my data</b><small>Download a file you can restore from</small></span></button>
+      <button class="li" data-a="import"><span class="grow"><b>Restore from a backup</b></span></button>
+      <button class="li danger" data-a="reset"><span class="grow"><b>Start again</b><small>Clears your plans, history and settings</small></span></button>
+      <p class="hint pad">Calories are per-portion estimates. Check packet labels when it matters.</p>
+    </section>
+    <input type="file" id="importFile" accept="application/json,.json" hidden>
+  </div>`;
+}
+const niceIng = (n) => cap(n.replace(/^(5% |0% |reduced-fat |light |tin of |cooked |lean )/, ''));
+
+/* ---------------- sheets ---------------- */
+function sheetRecipe(sh) {
+  const r = R(sh.rid); if (!r) return '';
+  const planned = !!(sh.k && sh.s);
+  const m = planned ? multFor(sh.k, sh.s) : sh.m;
+  const d = planned ? peek(sh.k) : null; const eaten = planned && d?.eaten?.[sh.s];
+  const n = planned ? nudge(r.id, sh.k, sh.s) : null;
+  const B = planned ? budgets(sh.k)[sh.s] : null;
+  const chips = [`${fmt(r.kcal * m)} kcal`, `${Math.round(r.p * m)}g protein`, `${Math.round(r.c * m)}g carbs`, `${Math.round(r.f * m)}g fat`, `${r.mins} min`].concat(r.batch ? ['Batch-cook friendly'] : []);
+  const where = planned ? ` · ${sh.k === todayKey() ? 'TODAY' : esc(dow(sh.k, 'long').toUpperCase())}` : '';
+  const addDaysChips = Array.from({ length: 7 }, (_, i) => { const kk = addDays(todayKey(), i); return `<button class="daychip sm${(sh.addOff || 0) === i ? ' on' : ''}" data-a="addOff" data-off="${i}"><span>${esc(dow(kk).toUpperCase())}</span><b>${dnum(kk)}</b></button>`; }).join('');
+  return `<div class="sh-head"><span class="slot">${SLOT[r.s].toUpperCase()}${where}</span><h2>${esc(r.name)}</h2></div>
+    <div class="chips">${chips.map((c) => `<span class="tag">${esc(c)}</span>`).join('')}</div>
+    ${n && !eaten ? `<div class="banner ${n.tone}"><span class="grow">${esc(n.long)}</span>${n.tone === 'warn' ? `<button class="btn white tiny" data-a="change" data-k="${sh.k}" data-s="${sh.s}">Change</button>` : ''}</div>` : ''}
+    <div class="card portion"><div class="grow"><b>Portion</b><small>${planned ? (d?.multUser?.[sh.s] ? `Set by you · <button class="link inline" data-a="portionAuto">fit to my day</button>` : `Sized to fit ${fmt(B)} kcal`) : `1× is ${fmt(r.kcal)} kcal`}</small></div>
+      <div class="stepper"><button class="sq sm" data-a="portion" data-step="-0.25" aria-label="Smaller portion">${I.minus}</button><b>${multLabel(m)}</b><button class="sq sm" data-a="portion" data-step="0.25" aria-label="Bigger portion">${I.plus}</button></div></div>
+    <div class="sec"><h2>INGREDIENTS</h2></div>
+    <p class="hint tight">Tap an ingredient to swap it for something else.</p>
+    <div class="card list">${r.ing.map((ig) => `<button class="ingrow${ig.swapped ? ' swapped' : ''}" data-a="ingOpen" data-ing="${esc(ig.orig)}"><span class="q">${esc(qtyLabel(ig.q, ig.u, m))}</span><span class="grow">${esc(cap(ig.nm))}${ig.swapped ? `<small>Instead of ${esc(ig.orig)}${ig.auto ? ' · you don’t like it' : ''}</small>` : ''}</span>${SUBS[ig.orig] ? I.swap : ''}</button>`).join('') || '<p class="hint pad">No ingredients listed.</p>'}</div>
+    ${r.steps?.length ? `<div class="sec"><h2>METHOD</h2></div><ol class="steps">${r.steps.map((s) => `<li>${esc(s)}</li>`).join('')}</ol>` : ''}
+    <div class="row between wrap">
+      <a class="link" href="https://www.bbcgoodfood.com/search?q=${encodeURIComponent(r.name)}" target="_blank" rel="noopener">Find similar on BBC Good Food</a>
+      ${r.mine ? `<button class="btn soft tiny danger" data-a="delRecipe" data-rid="${r.id}">Delete recipe</button>` : `<button class="btn soft tiny warn" data-a="block" data-rid="${r.id}">${I.thumb}Not for me</button>`}
+    </div>
+    ${planned ? '' : `<div class="sec"><h2>ADD TO A DAY</h2></div><div class="days">${addDaysChips}</div>`}
+    <div class="sh-actions">
+      ${planned
+        ? `<button class="btn primary grow" data-a="eat" data-k="${sh.k}" data-s="${sh.s}">${eaten ? 'Eaten · tap to undo' : 'Mark as eaten'}</button>`
+        : `<button class="btn primary grow" data-a="addToPlan">Use for ${(sh.addOff || 0) === 0 ? 'today' : esc(dow(addDays(todayKey(), sh.addOff), 'long'))}’s ${SLOT[r.s].toLowerCase()}</button>`}
+      <button class="sq round${S.favs[r.id] ? ' faved' : ''}" data-a="fav" data-rid="${r.id}" aria-label="${S.favs[r.id] ? 'Remove from saved' : 'Save recipe'}">${I.star}</button>
+    </div>`;
+}
+function sheetChange(sh) {
+  const { k, s } = sh; const B = budgets(k)[s]; const cur = peek(k)?.plan?.[s];
+  const others = openMealsText(k, s);
+  const opts = usable(s).filter((r) => r.id !== cur).map((r) => ({ r, v: score(r, s, k) })).sort((a, b) => b.v - a.v);
+  return `<div class="sh-head"><h2>Change ${SLOT[s].toLowerCase()}</h2></div>
+    <span class="cap blue">HAD SOMETHING ELSE?</span>
+    <div class="grid2">${(OFF_PLAN[s] || []).map(([name, kcal]) => `<button class="tile" data-a="logOff" data-name="${esc(name)}" data-kcal="${kcal}"><b>${esc(name)}</b><small>${fmt(kcal)} kcal</small></button>`).join('')}</div>
+    <div class="card form-row"><input id="offName" placeholder="What did you have?" maxlength="40"><input id="offKcal" type="number" inputmode="numeric" placeholder="kcal" min="0" max="5000"><button class="btn primary small" data-a="logCustom">Log</button></div>
+    <p class="hint tight">${others.length ? `Logging it resizes ${listNames(others)} so the day still adds up.` : 'Logging it updates what’s left for the day.'}</p>
+    <hr>
+    <span class="cap blue">OR SWAP THE RECIPE</span>
+    <p class="hint tight">Each one is sized to fit ${fmt(B)} kcal. Fresh ideas first.</p>
+    <div class="stack">${opts.slice(0, sh.more).map(({ r }) => {
+      const m = autoMult(r, B); const n = nudge(r.id, k, s);
+      return `<button class="opt" data-a="pickRecipe" data-rid="${r.id}"><div class="row"><b>${esc(r.name)}</b><span class="kc">${fmt(r.kcal * m)} kcal</span></div><small>${Math.round(r.p * m)}g protein · ${r.mins} min${m !== 1 ? ` · ${multLabel(m)} portion` : ''}</small>${chip(n)}</button>`;
+    }).join('')}</div>
+    ${opts.length > sh.more ? '<button class="btn outline" data-a="moreOptions">Show more</button>' : ''}`;
+}
+function sheetIng(sh) {
+  const r = R(sh.rid); const nm = sh.ing; const alts = SUBS[nm] || [];
+  const cur = r.ing.find((i) => i.orig === nm); const curName = cur?.swapped ? cur.nm : 'orig';
+  const dis = !!S.dislikes[nm];
+  const opt = (id, name, note, dk) => `<button class="radio${curName === id ? ' on' : ''}" data-a="ingPick" data-alt="${esc(id)}"><span class="dot"></span><span class="grow"><b>${esc(cap(name))}</b>${note ? `<small>${esc(note)}</small>` : ''}</span><span class="kc">${dk == null ? '' : dk === 0 ? 'Same kcal' : `${dk > 0 ? '+' : '−'}${Math.abs(dk)} kcal`}</span></button>`;
+  return `<button class="back" data-a="ingBack">${I.back}${esc(r.name.split(',')[0].split(' with ')[0])}</button>
+    <div class="sh-head"><h2>Swap ${esc(nm)}</h2><p class="muted">Calories and macros update for this recipe.</p></div>
+    <div class="stack">${opt('orig', nm, 'The original', null)}${alts.map((a) => opt(a[0], a[0], [a[5], a[2] ? `${a[2] > 0 ? '+' : ''}${a[2]}g protein` : ''].filter(Boolean).join(' · '), a[1])).join('')}</div>
+    ${alts.length ? '' : '<p class="hint">No good swap for this one. You can still mark it as a food you don’t like and recipes that need it won’t be suggested.</p>'}
+    <button class="toggle warnish${dis ? ' on' : ''}" data-a="dislike" data-ing="${esc(nm)}" aria-pressed="${dis}"><span class="box">${I.check}</span><span class="grow"><b>I don’t like ${esc(nm)}</b><small>${alts.length ? `We’ll use ${esc(alts[0][0])} instead, in every recipe` : 'We’ll skip recipes that need it'}</small></span></button>`;
+}
+function sheetDislikes() {
+  const names = new Set();
+  for (const r of baseRecipes()) for (const [, , nm] of r.ing || []) names.add(nm);
+  const skip = /oil|honey|soy|salsa|sauce|paste|pepper \(|black pepper|stock|flour|breadcrumbs|whey|seeds/;
+  const list = [...names].filter((n) => !skip.test(n)).sort((a, b) => niceIng(a).localeCompare(niceIng(b)));
+  return `<div class="sh-head"><h2>Foods you don’t like</h2><p class="muted">Tap to toggle. We swap them out where we can, or skip recipes that need them.</p></div>
+    <div class="chips">${list.map((nm) => `<button class="pchip${S.dislikes[nm] ? ' on' : ''}" data-a="dislike" data-ing="${esc(nm)}" aria-pressed="${!!S.dislikes[nm]}">${esc(niceIng(nm))}</button>`).join('')}</div>
+    <div class="sh-actions"><button class="btn primary grow" data-a="closeSheet">Done</button></div>`;
+}
+function sheetExtra(sh) {
+  const reg = sh.mode === 'regular';
+  const presets = reg ? [['Morning latte', 160], ['Oat flat white', 120], ['Protein shake', 150], ['Banana', 105], ['Brew, milk and sugar', 45], ['Greek yogurt pot', 130]] : SNACKS;
+  return `<div class="sh-head"><h2>${reg ? 'Add an everyday item' : 'Log a snack or drink'}</h2><p class="muted">${reg ? 'It’s logged for you every day, and your meals are sized around it.' : 'Tap one to add it. Meals you haven’t eaten yet resize to fit.'}</p></div>
+    <div class="grid2">${presets.map(([name, kcal]) => `<button class="tile" data-a="addExtra" data-name="${esc(name)}" data-kcal="${kcal}"><b>${esc(name)}</b><small>${kcal} kcal</small></button>`).join('')}</div>
+    <span class="cap blue">SOMETHING ELSE</span>
+    <div class="card form-row"><input id="exName" placeholder="${reg ? 'e.g. Morning latte' : 'What was it?'}" maxlength="40"><input id="exKcal" type="number" inputmode="numeric" placeholder="kcal" min="0" max="3000"><button class="btn primary small" data-a="addExtraCustom">Add</button></div>`;
+}
+function sheetNewRecipe(sh) {
+  const f = sh.form || {};
+  return `<div class="sh-head"><h2>Add a recipe</h2><p class="muted">One portion. Prep Pal sizes it to fit your day.</p></div>
+    <label class="field"><span>Name</span><input id="nrName" value="${esc(f.name || '')}" maxlength="60" placeholder="e.g. Mum’s chicken stew"></label>
+    <span class="cap blue">WHICH MEAL</span>
+    <div class="seg">${SLOTS.map((s) => `<button class="${sh.s === s ? 'on' : ''}" data-a="newSlot" data-s="${s}">${SLOT[s]}</button>`).join('')}</div>
+    <div class="grid2">
+      <label class="field"><span>Calories</span><input id="nrKcal" type="number" inputmode="numeric" value="${f.kcal || ''}" placeholder="kcal"></label>
+      <label class="field"><span>Protein (g)</span><input id="nrP" type="number" inputmode="numeric" value="${f.p || ''}"></label>
+      <label class="field"><span>Carbs (g)</span><input id="nrC" type="number" inputmode="numeric" value="${f.c || ''}"></label>
+      <label class="field"><span>Fat (g)</span><input id="nrF" type="number" inputmode="numeric" value="${f.f || ''}"></label>
+      <label class="field"><span>Minutes</span><input id="nrMins" type="number" inputmode="numeric" value="${f.mins || ''}" placeholder="20"></label>
+      <label class="check"><input id="nrBatch" type="checkbox"${f.batch ? ' checked' : ''}> Good for batch cooking</label>
+    </div>
+    <label class="field"><span>Ingredients, one per line</span><textarea id="nrIng" rows="5" placeholder="200 g chicken breast&#10;1 onion&#10;2 tbsp curry paste">${esc(f.ingText || '')}</textarea></label>
+    <label class="field"><span>Method, one step per line</span><textarea id="nrSteps" rows="4">${esc(f.stepText || '')}</textarea></label>
+    <div class="sh-actions"><button class="btn primary grow" data-a="saveRecipe">Save recipe</button></div>`;
+}
+function sheetSplit() {
+  return `<div class="sh-head"><h2>How the day is split</h2><p class="muted">The share of your calories each meal gets, before anything off-plan moves things around.</p></div>
+    ${SLOTS.map((s) => `<label class="field inline"><span>${SLOT[s]}</span><input data-split="${s}" type="number" inputmode="numeric" min="5" max="90" value="${splitOf(s)}"><em>%</em></label>`).join('')}
+    <p class="hint">${SLOTS.reduce((a, s) => a + splitOf(s), 0) !== 100 ? 'These don’t add up to 100, so they’re used as proportions.' : 'Adds up to 100%.'}</p>
+    <div class="sh-actions"><button class="btn primary grow" data-a="closeSheet">Done</button></div>`;
+}
+function sheetConfirmReset() {
+  return `<div class="sh-head"><h2>Start again?</h2><p class="muted">This clears your plans, history, recipes and settings${user ? ' on every device' : ''}. Back up first if you might want them.</p></div>
+    <div class="sh-actions"><button class="btn outline grow" data-a="closeSheet">Cancel</button><button class="btn danger grow" data-a="doReset">Clear everything</button></div>`;
+}
+function renderSheet() {
+  const sh = ui.sheet;
+  if (!sh) { if ($sheet.innerHTML) { $sheet.innerHTML = ''; document.body.classList.remove('locked'); } return; }
+  const prev = $sheet.querySelector('.sheet-body'); const top = prev && prev.dataset.type === sh.type + (sh.rid || '') ? prev.scrollTop : 0;
+  const html = { recipe: sheetRecipe, change: sheetChange, ing: sheetIng, dislikes: sheetDislikes, extra: sheetExtra, newRecipe: sheetNewRecipe, split: sheetSplit, confirmReset: sheetConfirmReset }[sh.type]?.(sh) || '';
+  $sheet.innerHTML = `<div class="scrim" data-a="closeSheet"></div><div class="sheet-body" role="dialog" aria-modal="true" data-type="${esc(sh.type + (sh.rid || ''))}"><div class="grab"></div>${html}</div>`;
+  $sheet.querySelector('.sheet-body').scrollTop = top;
+  document.body.classList.add('locked');
+}
+
+/* ---------------- setup + sign in ---------------- */
+function viewSetup() {
+  const s1 = ui.setupStep === 1;
+  return `<div class="setup">
+    <div class="brand light"><span class="logo">${I.logo}</span><b>PREP PAL</b></div>
+    <div class="steps2"><i class="on"></i><i class="${s1 ? '' : 'on'}"></i></div>
+    ${s1 ? `<div class="grow col gap">
+      <div><span class="cap aqua">STEP 1 OF 2</span><h1>What’s your daily calorie target?</h1></div>
+      <div class="stepper dark"><button class="sq" data-a="target" data-step="-50" aria-label="50 fewer">${I.minus}</button><div><b>${fmt(S.target)}</b><small>kcal a day</small></div><button class="sq" data-a="target" data-step="50" aria-label="50 more">${I.plus}</button></div>
+      <div class="presets">${[2000, 2500, 3000, 3500].map((t) => `<button class="${S.target === t ? 'on' : ''}" data-a="preset" data-t="${t}">${fmt(t)}</button>`).join('')}</div>
+      <p class="soft">Use the figure from your coach, nutrition plan or fitness app. You can change it any time.</p>
+    </div>` : `<div class="grow col gap">
+      <div><span class="cap aqua">STEP 2 OF 2</span><h1>Which meals should we plan?</h1></div>
+      ${SLOTS.map((s) => `<button class="toggle dark${S.on[s] ? ' on' : ''}" data-a="meal" data-s="${s}" aria-pressed="${S.on[s]}"><span class="box">${I.check}</span><span class="grow">${SLOT[s]}</span><span class="kc">${fmt(baseBudget(s, todayKey()))} kcal</span></button>`).join('')}
+      <p class="soft">Just dinner? Untick the others. Their share of the day is left free for you to log. Have a latte every morning? Add it under Me → Every day.</p>
+    </div>`}
+    <div class="row gap">${s1 ? '' : '<button class="btn ghostlight" data-a="setupBack">Back</button>'}<button class="btn aqua grow" data-a="setupNext">${s1 ? 'Next' : 'Build my plan'}</button></div>
+  </div>`;
+}
+function authMsg(e) {
+  const c = e?.code || '';
+  return ({
+    'auth/invalid-credential': 'That email and password don’t match.', 'auth/wrong-password': 'That password isn’t right.', 'auth/user-not-found': 'No account with that email. Tap “Create an account”.',
+    'auth/email-already-in-use': 'There’s already an account with that email. Sign in instead.', 'auth/weak-password': 'Use at least 6 characters.', 'auth/invalid-email': 'That email doesn’t look right.',
+    'auth/popup-closed-by-user': 'Sign-in was closed before it finished.', 'auth/popup-blocked': 'The sign-in window was blocked. Try again, or use email and password.',
+    'auth/unauthorized-domain': 'This web address isn’t allowed yet. In Firebase, add it under Authentication → Settings → Authorised domains.',
+    'auth/network-request-failed': 'No signal. Try again when you’re connected.',
+  })[c] || (e?.message || 'Something went wrong. Try again.');
+}
+async function authDo(fn) {
+  authScreen = { ...authScreen, busy: true, error: '' }; render();
+  try { await fn(); } catch (e) { authScreen = { ...authScreen, busy: false, error: authMsg(e) }; render(); }
+}
+function viewAuth() {
+  const a = authScreen || { mode: 'signin' };
+  return `<div class="setup auth">
+    <div class="brand light"><span class="logo">${I.logo}</span><b>PREP PAL</b></div>
+    <div class="grow col gap">
+      <h1>Eat to your target, without the maths.</h1>
+      <p class="soft">Sign in so your plan and history follow you between devices.</p>
+      <button class="btn aqua" data-a="google"${a.busy ? ' disabled' : ''}>Continue with Google</button>
+      <div class="or"><span>or use email</span></div>
+      <input id="authEmail" type="email" autocomplete="email" placeholder="Email">
+      <input id="authPass" type="password" autocomplete="${a.mode === 'create' ? 'new-password' : 'current-password'}" placeholder="Password">
+      ${a.error ? `<p class="err">${esc(a.error)}</p>` : ''}
+      <button class="btn ghostlight" data-a="emailAuth"${a.busy ? ' disabled' : ''}>${a.mode === 'create' ? 'Create account' : 'Sign in'}</button>
+      <div class="row between"><button class="link light" data-a="authMode" data-mode="${a.mode === 'create' ? 'signin' : 'create'}">${a.mode === 'create' ? 'I already have an account' : 'Create an account'}</button>${a.mode === 'create' ? '' : '<button class="link light" data-a="resetPass">Forgot password</button>'}</div>
+    </div>
+  </div>`;
+}
+
+/* ---------------- render ---------------- */
+function render() {
+  if (!S && authScreen) { $app.innerHTML = viewAuth(); $tabbar.hidden = true; renderSheet(); return; }
+  if (!S) return;
+  if (!S.setup) { $app.innerHTML = viewSetup(); $tabbar.hidden = true; ui.sheet = null; renderSheet(); return; }
+  if (ensurePlans()) store.saveLocal(S);   // plans filled in on open aren't a change worth syncing
+  const v = { today: viewToday, prep: viewPrep, recipes: viewRecipes, me: viewMe }[ui.tab] || viewToday;
+  $app.innerHTML = header() + v();
+  $tabbar.hidden = false;
+  for (const b of $tabbar.querySelectorAll('button')) b.classList.toggle('on', b.dataset.tab === ui.tab);
+  renderSheet();
+}
+
+document.addEventListener('click', (e) => {
+  const el = e.target.closest('[data-a]'); if (!el || el.disabled) return;
+  const fn = A[el.dataset.a]; if (!fn) return;
+  e.preventDefault();
+  fn(el);
+});
+document.addEventListener('input', (e) => {
+  if (e.target.id === 'q') { ui.q = e.target.value; const lib = document.getElementById('lib'); if (lib) lib.innerHTML = libraryList(); }
+});
+document.addEventListener('change', (e) => {
+  const sp = e.target.dataset?.split;
+  if (sp) { S.split[sp] = clamp(Number(e.target.value) || SPLIT[sp], 5, 90); for (let i = 0; i < 7; i++) { const d = peek(addDays(todayKey(), i)); if (d) for (const s of SLOTS) if (!d.eaten[s] && !d.multUser[s]) delete d.mult[s]; } save(); }
+  if (e.target.id === 'importFile' && e.target.files?.[0]) {
+    e.target.files[0].text().then((t) => {
+      try { const data = JSON.parse(t); if (!data || typeof data !== 'object' || !data.days) throw new Error(); S = normalize(data); save(); toast('Backup restored'); }
+      catch { toast('That file isn’t a Prep Pal backup'); }
+    });
+  }
+});
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && ui.sheet) { ui.sheet = null; render(); } });
+// A new day starts while the app is open (or it's reopened the next morning)
+let lastDay = todayKey();
+document.addEventListener('visibilitychange', () => { if (!document.hidden && todayKey() !== lastDay) { lastDay = todayKey(); ui.off = 0; gen++; render(); } });
+
+/* ---------------- storage ---------------- */
+function localStore() {
+  const KEY = 'pp.state.local';
+  return {
+    kind: 'local',
+    load() { try { return JSON.parse(ls.get(KEY)); } catch { return null; } },
+    save(s) { ls.set(KEY, JSON.stringify(s)); },
+    saveLocal(s) { ls.set(KEY, JSON.stringify(s)); },
+  };
+}
+async function firebaseStore() {
+  const base = `https://www.gstatic.com/firebasejs/${FIREBASE_VERSION}`;
+  const [fbApp, fs, fa] = await Promise.all([import(`${base}/firebase-app.js`), import(`${base}/firebase-firestore.js`), import(`${base}/firebase-auth.js`)]);
+  const app = fbApp.initializeApp(firebaseConfig);
+  const db = fs.initializeFirestore(app, { localCache: fs.persistentLocalCache({ tabManager: fs.persistentSingleTabManager({ forceOwnership: true }) }) });
+  const auth = fa.getAuth(app);
+  let ref = null, unsub = null, timer = null, uid = null;
+  let ready = false, pending = false;   // nothing is sent until we've heard from the server once
+  const cacheKey = () => `pp.state.${uid}`;
+  const push = (s) => {
+    if (!ref) return;
+    if (!ready) { pending = true; return; }
+    sync = navigator.onLine ? 'saving' : 'offline'; paintSync();
+    fs.setDoc(ref, { data: JSON.stringify(s), updatedAt: s.updatedAt || 0 }).then(() => { sync = 'synced'; paintSync(); }).catch((e) => { console.error(e); sync = 'error'; paintSync(); });
+  };
+  return {
+    kind: 'firebase',
+    onAuth: (fn) => fa.onAuthStateChanged(auth, fn),
+    google: () => { const p = new fa.GoogleAuthProvider(); p.setCustomParameters({ prompt: 'select_account' }); return fa.signInWithPopup(auth, p); },
+    signIn: (e, p) => fa.signInWithEmailAndPassword(auth, e, p),
+    signUp: (e, p) => fa.createUserWithEmailAndPassword(auth, e, p),
+    reset: (e) => fa.sendPasswordResetEmail(auth, e),
+    signOut: () => fa.signOut(auth),
+    open(u, onRemote) {
+      uid = u.uid; ref = fs.doc(db, 'users', uid); ready = false; pending = false;
+      unsub?.();
+      unsub = fs.onSnapshot(ref, { includeMetadataChanges: true }, (snap) => {
+        const fromServer = !snap.metadata.fromCache;
+        const remote = snap.exists() ? snap.data() : null;
+        const newer = remote && (remote.updatedAt || 0) > (S?.updatedAt || 0);
+        if (newer && !snap.metadata.hasPendingWrites) { try { onRemote(JSON.parse(remote.data)); } catch (e) { console.error(e); } }
+        if (fromServer && !ready) {
+          ready = true;
+          if (!newer && S && (pending || !remote || (S.updatedAt || 0) > (remote.updatedAt || 0))) push(S);
+          else { sync = 'synced'; paintSync(); }
+        } else if (fromServer && !snap.metadata.hasPendingWrites) { sync = 'synced'; paintSync(); }
+        else if (!fromServer && !navigator.onLine) { sync = 'offline'; paintSync(); }
+      }, (e) => { console.error(e); sync = 'error'; paintSync(); });
+    },
+    close() { unsub?.(); unsub = null; ref = null; uid = null; ready = false; },
+    saveLocal(s) { if (uid) ls.set(cacheKey(), JSON.stringify(s)); },
+    load() { try { return JSON.parse(ls.get(cacheKey())); } catch { return null; } },
+    save(s) { if (!uid) return; ls.set(cacheKey(), JSON.stringify(s)); clearTimeout(timer); timer = setTimeout(() => push(s), 700); },
+  };
+}
+function paintSync() {
+  const el = document.querySelector('.sync'); if (!el) return;
+  el.className = 'sync ' + sync;
+  el.textContent = { local: 'On this phone', synced: 'Synced', saving: 'Saving…', offline: 'Offline · saved here', error: 'Not syncing' }[sync] || '';
+}
+
+async function start() {
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
+  const forceLocal = new URLSearchParams(location.search).has('local');
+  if (!firebaseConfig || forceLocal) {
+    store = localStore(); sync = 'local';
+    S = normalize(store.load()); gen++; render(); return;
+  }
+  try { store = await firebaseStore(); }
+  catch (e) {
+    console.error(e);
+    $app.innerHTML = '<div class="setup"><div class="grow col gap"><h1>Can’t connect</h1><p class="soft">Prep Pal needs signal the very first time it opens. Try again when you’re connected.</p><button class="btn aqua" onclick="location.reload()">Try again</button></div></div>';
+    return;
+  }
+  store.onAuth((u) => {
+    if (!u) { store.close(); user = null; S = null; authScreen = authScreen || { mode: 'signin' }; ui.sheet = null; render(); return; }
+    user = { uid: u.uid, email: u.email || '', name: u.displayName || '' }; authScreen = null;
+    sync = navigator.onLine ? 'saving' : 'offline';
+    store.open(u, (remote) => { S = normalize(remote); gen++; store.saveLocal(S); render(); });
+    // This account's copy on this phone; or, the first time, whatever was set up here before signing in
+    let cached = store.load();
+    if (!cached) { try { cached = JSON.parse(ls.get('pp.state.local')); } catch { cached = null; } }
+    S = normalize(cached); gen++;
+    render();
+  });
+}
+addEventListener('online', () => { if (sync === 'offline') { sync = 'saving'; paintSync(); } });
+addEventListener('offline', () => { if (store?.kind === 'firebase') { sync = 'offline'; paintSync(); } });
+
+start();

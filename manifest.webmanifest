@@ -1,0 +1,15 @@
+{
+  "name": "Prep Pal",
+  "short_name": "Prep Pal",
+  "description": "Your daily calories turned into breakfast, lunch and dinner, sized to fit.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#F1F3F7",
+  "theme_color": "#0F1B33",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

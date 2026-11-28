@@ -1,9 +1,9 @@
 // Service worker: keeps Prep Pal working with no signal.
 // Your data's offline storage is handled separately (on the phone, and by Firebase when it's set up).
 // Bump VERSION whenever you change the app files so phones pick up the update.
-const VERSION = 'prep-pal-v8';
+const VERSION = 'prep-pal-v9';
 const SHELL = [
-  './', './index.html', './app.js', './recipes.js', './builds.js', './styles.css', './firebase-config.js',
+  './', './index.html', './app.js', './recipes.js', './builds.js', './foods.js', './styles.css', './firebase-config.js',
   './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png',
 ];
 const FIREBASE_CDN = 'https://www.gstatic.com/firebasejs/';

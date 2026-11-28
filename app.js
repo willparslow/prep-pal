@@ -1,6 +1,7 @@
 import * as cfg from './firebase-config.js';
 import { RECIPES, SUBS, OFF_PLAN, SNACKS } from './recipes.js';
 import { BUILDS } from './builds.js';
+import { FOODS, GROUP_TAGS } from './foods.js';
 const BUILD = Object.fromEntries(BUILDS.map((b) => [b.id, b]));
 
 /* ------------------------------------------------------------------ *
@@ -119,7 +120,7 @@ function comboTot(def, combo) {
 }
 const groupSteps = (g, c) => g.opts.reduce((a, o) => a + (c[o.id] || 0), 0);
 /** Top a combo up (or trim it down) towards a calorie budget, favouring protein */
-function fitCombo(def, start, budget) {
+function fitCombo(def, start, budget, keep = []) {
   const c = {}; for (const [id, q] of Object.entries(start || {})) if (def.opt[id] && q > 0) c[id] = q;
   for (const g of def.groups) if (g.min && groupSteps(g, c) < g.min) { const o = g.opts.find((x) => c[x.id]) || g.opts[0]; if (o) c[o.id] = (c[o.id] || 0) + g.min - groupSteps(g, c); }
   const all = Object.values(def.opt); const tot = () => comboTot(def, c).kcal;
@@ -139,12 +140,18 @@ function fitCombo(def, start, budget) {
   }
   for (let i = 0; i < 60; i++) {
     const over = tot() - budget; if (over <= 40) break;
-    let best = null, bv = 1e9;
-    for (const { o, g } of all) {
-      const q = c[o.id] || 0; if (!q || o.kcal <= 0) continue;
-      if (g.min && groupSteps(g, c) - 1 < g.min) continue;
-      const v = (o.p / o.kcal) * 10;
-      if (v < bv) { bv = v; best = o; }
+    let best = null;
+    // trim things you didn't choose yourself first
+    for (const protect of [true, false]) {
+      let bv = 1e9;
+      for (const { o, g } of all) {
+        const q = c[o.id] || 0; if (!q || o.kcal <= 0) continue;
+        if (protect && keep.includes(o.id)) continue;
+        if (g.min && groupSteps(g, c) - 1 < g.min) continue;
+        const v = (o.p / o.kcal) * 10;
+        if (v < bv) { bv = v; best = o; }
+      }
+      if (best) break;
     }
     if (!best) break; if (!--c[best.id]) delete c[best.id];
   }
@@ -401,6 +408,7 @@ const A = {
       if (q) { if (g.min) return toast(`Pick a different ${g.name.toLowerCase()} to swap it`); delete c[o.id]; }
       else { const was = groupSteps(g, c); for (const y of g.opts) delete c[y.id]; c[o.id] = Math.min(o.max, Math.max(1, was, g.min || 0)); }
     } else if (q) delete c[o.id]; else c[o.id] = 1;
+    if (c[o.id]) keepIt(sh, o.id);
     setCombo(sh, c);
   },
   bQty(el) {
@@ -409,11 +417,12 @@ const A = {
     if (q > o.max) return toast(`That’s the most for ${o.name.toLowerCase()}`);
     if (step < 0 && g.min && groupSteps(g, c) - 1 < g.min) return toast(`Needs at least ${g.min} of ${g.name.toLowerCase()}`);
     if (q <= 0) delete c[o.id]; else c[o.id] = q;
+    if (step > 0) keepIt(sh, o.id);
     setCombo(sh, c);
   },
   bTop() {
     const sh = ui.sheet; const { def, combo, target } = builderState(sh);
-    const before = comboTot(def, combo).kcal; const c = fitCombo(def, combo, target); const after = comboTot(def, c).kcal;
+    const before = comboTot(def, combo).kcal; const c = fitCombo(def, combo, target, sh.keep || []); const after = comboTot(def, c).kcal;
     setCombo(sh, c);
     toast(Math.round(after) === Math.round(before) ? 'Already about right for this meal' : `${after > before ? 'Topped up' : 'Trimmed'} to ${fmt(after)} kcal`);
   },
@@ -437,13 +446,22 @@ const A = {
   },
   bOwnOpen(el) { ui.sheet.addG = el.dataset.g; render(); $sheet.querySelector('#ownName')?.focus(); },
   bOwn() {
-    const sh = ui.sheet; const { def, combo } = builderState(sh);
-    const name = ($sheet.querySelector('#ownName')?.value || '').trim(); const kcal = Number($sheet.querySelector('#ownKcal')?.value);
-    const p = Number($sheet.querySelector('#ownP')?.value) || 0;
-    if (!name) return toast('What’s it called?');
-    if (!(kcal >= 0)) return toast('Pop in roughly how many calories');
-    const id = 'my-' + rid();
-    (S.addins[def.id] ||= []).push({ id, g: sh.addG, name, amt: 1, unit: 'portion', kcal, p, c: 0, f: 0, cat: 'c', max: 4 });
+    const sh = ui.sheet; const { def, combo } = builderState(sh); const fd = sh.food;
+    const id = 'my-' + rid(); let item;
+    if (fd) {
+      const amt = Number($sheet.querySelector('#ownAmt')?.value) || fd.portion;
+      if (!(amt > 0)) return toast('How much would you have?');
+      const k = (x) => Math.round((x * amt / 100) * 10) / 10;
+      item = { id, g: sh.addG, name: fd.name, amt, unit: fd.unit, kcal: Math.round(fd.kcal * amt / 100), p: k(fd.p), c: k(fd.c), f: k(fd.f), cat: fd.cat, max: 4 };
+    } else {
+      const name = ($sheet.querySelector('#ownName')?.value || '').trim(); const kcal = Number($sheet.querySelector('#ownKcal')?.value);
+      const p = Number($sheet.querySelector('#ownP')?.value) || 0;
+      if (!name) return toast('What’s it called?');
+      if (!(kcal >= 0) || $sheet.querySelector('#ownKcal')?.value === '') return toast('Pick a food from the list, or pop in roughly how many calories');
+      item = { id, g: sh.addG, name, amt: 1, unit: 'portion', kcal, p, c: 0, f: 0, cat: 'c', max: 4 };
+    }
+    const name = item.name; sh.food = null; sh.manual = false; keepIt(sh, id);
+    (S.addins[def.id] ||= []).push(item);
     gen++; sh.addG = null;
     const c = { ...combo }; const grp = buildDef(R(sh.rid)).groups.find((x) => x.opts.some((y) => y.id === id));
     if (grp?.pick === 'one') for (const y of grp.opts) delete c[y.id];
@@ -454,7 +472,27 @@ const A = {
     S.addins[def.id] = (S.addins[def.id] || []).filter((x) => x.id !== id);
     const c = { ...combo }; delete c[id]; gen++; setCombo(sh, c);
   },
-  bCancelOwn() { ui.sheet.addG = null; render(); },
+  bCancelOwn() { ui.sheet.addG = null; ui.sheet.food = null; ui.sheet.manual = false; render(); },
+  bOwnOpen2(el) { const sh = ui.sheet; sh.addG = el.dataset.g; sh.food = null; sh.manual = false; render(); $sheet.querySelector('#ownName')?.focus(); },
+  fPick(el) {
+    const sh = ui.sheet; const list = el.dataset.src === 'web' ? (webCache[sh.webQ] || []) : FOODS.map(foodObj);
+    const fd = el.dataset.src === 'web' ? list[Number(el.dataset.i)] : foodObj(FOODS[Number(el.dataset.i)]);
+    if (!fd) return;
+    sh.food = { ...fd }; const inp = $sheet.querySelector('#ownName'); if (inp) { inp.value = fd.name; inp.blur(); }
+    paintOwn();
+  },
+  fAmt(el) { const a = $sheet.querySelector('#ownAmt'); if (a) { a.value = el.dataset.amt; paintOwnNumbers(); } },
+  fClear() { const sh = ui.sheet; sh.food = null; const inp = $sheet.querySelector('#ownName'); if (inp) { inp.value = ''; inp.focus(); } paintOwn(); },
+  fManual() { const sh = ui.sheet; sh.manual = true; sh.food = null; paintOwn(); $sheet.querySelector('#ownKcal')?.focus(); },
+  async fWeb() {
+    const sh = ui.sheet; const q = ($sheet.querySelector('#ownName')?.value || '').trim();
+    if (q.length < 2) return toast('Type a bit more first');
+    sh.webQ = q; sh.webState = 'loading'; paintOwn();
+    const res = webCache[q] || await searchOnline(q);
+    if (ui.sheet !== sh) return;
+    if (res) webCache[q] = res;
+    sh.webState = res ? (res.length ? 'done' : 'none') : 'error'; paintOwn();
+  },
   bSlot(el) { ui.sheet.slot = el.dataset.s; render(); },
   fav(el) { const id = el.dataset.rid; S.favs[id] = !S.favs[id]; if (!S.favs[id]) delete S.favs[id]; save(); },
   block(el) {
@@ -620,6 +658,118 @@ function builderState(sh) {
 function setCombo(sh, c) {
   if (sh.k && sh.s) { const d = day(sh.k); d.combo[sh.s] = c; d.comboUser[sh.s] = true; did('change'); save(); }
   else { sh.combo = c; sh.edited = true; render(); }
+}
+function keepIt(sh, id) { sh.keep ||= []; if (!sh.keep.includes(id)) sh.keep.push(id); }
+
+/* ---------------- food search for "Add your own" ---------------- */
+const foodObj = (f, i) => ({ name: f[0], kcal: f[1], p: f[2], c: f[3], f: f[4], portion: f[5], unit: f[6], label: f[7], tags: f[8].split(' '), alias: f[9] || '',
+  cat: /meat|fish/.test(f[8]) ? 'm' : /dairy|cheese/.test(f[8]) ? 'd' : /fruit|veg/.test(f[8]) ? 'v' : /bread/.test(f[8]) ? 'b' : 'c' });
+function searchFoods(q, gid) {
+  const tags = GROUP_TAGS[gid] || [];
+  const words = q.toLowerCase().trim().split(/\s+/).filter(Boolean);
+  const out = [];
+  FOODS.forEach((f, i) => {
+    const name = f[0].toLowerCase(); const hay = name + ' ' + (f[9] || '').toLowerCase();
+    let sc = 0;
+    if (!words.length) { if (!tags.some((t) => f[8].split(' ').includes(t))) return; sc = 1; }
+    else {
+      if (!words.every((w) => hay.includes(w))) return;
+      sc = name.startsWith(words.join(' ')) ? 4 : hay.split(/[\s,()]+/).some((w) => w.startsWith(words[0])) ? 2.5 : 1;
+    }
+    if (tags.some((t) => f[8].split(' ').includes(t))) sc += 0.6;
+    out.push({ i, sc });
+  });
+  return out.sort((a, b) => b.sc - a.sc).slice(0, words.length ? 8 : 10).map((x) => x.i);
+}
+const webCache = {};
+async function searchOnline(q) {
+  const enc = encodeURIComponent(q); const fields = 'product_name,brands,nutriments,serving_quantity,serving_size';
+  const urls = [
+    `https://search.openfoodfacts.org/search?q=${enc}&page_size=15&langs=en&fields=${fields}`,
+    `https://world.openfoodfacts.org/cgi/search.pl?search_terms=${enc}&search_simple=1&action=process&json=1&page_size=15&fields=${fields}`,
+  ];
+  for (const u of urls) {
+    try {
+      const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 9000);
+      const r = await fetch(u, { signal: ctl.signal }); clearTimeout(t);
+      if (!r.ok) continue;
+      const j = await r.json();
+      const seen = new Set();
+      const list = (j.hits || j.products || []).map(webFood).filter((x) => { if (!x) return false; const k = x.name.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; }).slice(0, 8);
+      return list;
+    } catch { /* try the next one */ }
+  }
+  return null;
+}
+function webFood(p) {
+  const pick = (v) => typeof v === 'string' ? v : Array.isArray(v) ? v[0] : v && typeof v === 'object' ? (v.en || v.main || Object.values(v)[0]) : '';
+  const name = String(pick(p.product_name) || '').trim(); if (!name) return null;
+  const n = p.nutriments || {};
+  const kcal = Number(n['energy-kcal_100g'] ?? (n.energy_100g ? n.energy_100g / 4.184 : NaN));
+  if (!(kcal > 0)) return null;
+  const brand = String(pick(p.brands) || '').split(',')[0].trim();
+  const sq = Number(p.serving_quantity);
+  return { name: brand && !name.toLowerCase().includes(brand.toLowerCase()) ? `${name} (${brand})` : name, kcal: Math.round(kcal), p: +(n.proteins_100g || 0), c: +(n.carbohydrates_100g || 0), f: +(n.fat_100g || 0),
+    portion: sq > 0 && sq < 1000 ? Math.round(sq) : 30, unit: 'g', label: p.serving_size ? String(p.serving_size) : (sq > 0 ? `${Math.round(sq)}g serving` : 'a typical portion'), cat: 'c', web: true };
+}
+function suggHTML(sh) {
+  const q = ($sheet.querySelector('#ownName')?.value || '').trim();
+  if (sh.food || sh.manual) return '';
+  const local = searchFoods(q, sh.addG).map((i) => { const f = foodObj(FOODS[i]); return `<button class="sugg" data-a="fPick" data-i="${i}"><b>${esc(f.name)}</b><small>${esc(f.label)} · ${Math.round(f.kcal * f.portion / 100)} kcal</small></button>`; }).join('');
+  let web = '';
+  if (sh.webQ && sh.webQ === q) {
+    if (sh.webState === 'loading') web = '<p class="hint pad">Searching the online food database…</p>';
+    else if (sh.webState === 'error') web = '<p class="hint pad">Couldn’t reach the online food database. Check your signal, or type the calories in yourself.</p>';
+    else if (sh.webState === 'none') web = '<p class="hint pad">Nothing found online either. Try another word, or type the calories in yourself.</p>';
+    else web = `<div class="sugg-h">FROM THE ONLINE FOOD DATABASE</div>` + (webCache[q] || []).map((f, i) => `<button class="sugg" data-a="fPick" data-src="web" data-i="${i}"><b>${esc(f.name)}</b><small>${esc(f.label)} · ${Math.round(f.kcal * f.portion / 100)} kcal</small></button>`).join('');
+  }
+  return `${q ? '' : '<div class="sugg-h">POPULAR FOR THIS</div>'}${local || (q ? '<p class="hint pad">Not in the built-in list.</p>' : '')}${web}
+    <div class="sugg-foot">${q.length >= 2 && !(sh.webQ === q && sh.webState) ? `<button class="link" data-a="fWeb">Search online for “${esc(q)}”</button>` : ''}<button class="link" data-a="fManual">Type the calories myself</button></div>`;
+}
+function pickHTML(sh) {
+  const fd = sh.food;
+  if (sh.manual) return `<div class="row gap"><input id="ownKcal" type="number" inputmode="numeric" placeholder="kcal"><input id="ownP" type="number" inputmode="numeric" placeholder="protein g"></div><small class="muted">Calories and protein for the amount you’d usually add.</small>`;
+  if (!fd) return '';
+  const st = builderState(sh); const { def, combo, target } = st;
+  const left = Math.round(target - comboTot(def, combo).kcal);
+  // if the meal's already full: how much room "Top me up" could make by trimming what you didn't pick yourself
+  const floor = comboTot(def, fitCombo(def, combo, 0, sh.keep || [])).kcal;
+  const room = Math.round(target - floor);
+  const amtFor = (k) => fd.kcal > 0 ? Math.floor((k / fd.kcal) * 100 / 5) * 5 : 0;
+  const fitNow = amtFor(left), fitRoom = Math.min(amtFor(room), fd.portion * 4);
+  const fitAmt = left > 0 ? fitNow : fitRoom;
+  const u = fd.unit;
+  const mealName = SLOT[st.planned ? sh.s : st.slot].toLowerCase();
+  return `<div class="picked">
+    <div class="row"><b>${esc(fd.name)}</b><button class="link" data-a="fClear">Change</button></div>
+    <small class="muted">A typical portion is ${esc(fd.label)} (${fd.portion}${u}), ${Math.round(fd.kcal * fd.portion / 100)} kcal. ${fd.kcal} kcal per 100${u}.${fd.web ? ' From the online food database.' : ''}</small>
+    <div class="fit ${fitAmt <= 0 ? 'warn' : (left > 30 ? fitNow : fitRoom) < fd.portion ? 'tight' : ''}">${left > 30
+      ? (fitNow >= fd.portion
+        ? `You’ve ${left} kcal left in this ${mealName}, so a usual portion (${fd.portion}${u}) fits easily. The most you could have without going over is about <b>${fitNow}${u}</b>.`
+        : `You’ve ${left} kcal left in this ${mealName}, so you can have about <b>${fitNow}${u}</b>, a bit less than a usual portion.`)
+      : fitRoom >= fd.portion
+        ? `Your ${mealName} is already full, but a usual portion (${fd.portion}${u}) fits. Add it, then tap <b>Top me up</b> and it’ll trim the other bits to make room. The most that could fit is about <b>${fitRoom}${u}</b>.`
+        : fitRoom > 0
+          ? `Your ${mealName} is already full. Even with the other bits trimmed there’s only room for about <b>${fitRoom}${u}</b>, a bit less than usual.`
+        : `There isn’t room for this in your ${mealName} without going over, even with the other bits trimmed.`}</div>
+    <div class="row gap amt"><label class="grow"><span>How much?</span><span class="amtin"><input id="ownAmt" type="number" inputmode="decimal" value="${fitAmt > 0 && fitAmt < fd.portion ? fitAmt : fd.portion}"><em>${u}</em></span></label><span class="amtk" id="ownAmtK"></span></div>
+    <div class="chips">
+      <button class="pchip" data-a="fAmt" data-amt="${fd.portion}">Usual: ${fd.portion}${u}</button>
+      ${fitAmt > 0 && fitAmt !== fd.portion ? `<button class="pchip" data-a="fAmt" data-amt="${fitAmt}">What fits: ${fitAmt}${u}</button>` : ''}
+    </div>
+  </div>`;
+}
+function paintOwn() {
+  const sh = ui.sheet; if (!sh) return;
+  const s1 = $sheet.querySelector('#ownSugg'); const s2 = $sheet.querySelector('#ownPick');
+  if (s1) s1.innerHTML = suggHTML(sh);
+  if (s2) s2.innerHTML = pickHTML(sh);
+  paintOwnNumbers();
+}
+function paintOwnNumbers() {
+  const sh = ui.sheet; const fd = sh?.food; const out = $sheet.querySelector('#ownAmtK'); if (!fd || !out) return;
+  const amt = Number($sheet.querySelector('#ownAmt')?.value) || 0;
+  out.textContent = `= ${Math.round(fd.kcal * amt / 100)} kcal · ${Math.round(fd.p * amt / 10) / 10}g protein`;
 }
 function setTarget(t) {
   S.target = clamp(Math.round(t / 10) * 10, 1000, 6000);
@@ -982,8 +1132,10 @@ function sheetBuild(sh) {
         ${o.mine ? `<button class="iconbtn" data-a="bDelOwn" data-o="${esc(o.id)}" aria-label="Remove ${esc(o.name)} from the list">${I.x}</button>` : ''}
       </div>`;
     }).join('');
-    const form = sh.addG === g.id ? `<div class="ownform"><input id="ownName" placeholder="Name, e.g. Lidl granola" maxlength="40"><div class="row gap"><input id="ownKcal" type="number" inputmode="numeric" placeholder="kcal"><input id="ownP" type="number" inputmode="numeric" placeholder="protein g"></div><small class="muted">Calories for the amount you’d usually add.</small><div class="row gap"><button class="btn soft small" data-a="bCancelOwn">Cancel</button><button class="btn primary small grow" data-a="bOwn">Add to ${esc(g.name.toLowerCase())}</button></div></div>`
-      : `<button class="addrow sm" data-a="bOwnOpen" data-g="${esc(g.id)}">${I.plus}Add your own</button>`;
+    const form = sh.addG === g.id ? `<div class="ownform"><label class="search sm">${I.search}<span class="sr">Search foods</span><input id="ownName" placeholder="Start typing, e.g. Nutella" maxlength="60" autocomplete="off" value="${esc(sh.food?.name || '')}"></label>
+        <div id="ownSugg" class="suggs">${suggHTML(sh)}</div><div id="ownPick">${pickHTML(sh)}</div>
+        <div class="row gap"><button class="btn soft small" data-a="bCancelOwn">Cancel</button><button class="btn primary small grow" data-a="bOwn">Add to ${esc(g.name.toLowerCase())}</button></div></div>`
+      : `<button class="addrow sm" data-a="bOwnOpen2" data-g="${esc(g.id)}">${I.plus}Add your own</button>`;
     return `<div class="bgroup"><div class="sec"><h2>${esc(g.name.toUpperCase())}</h2><span>${g.pick === 'one' ? 'Pick one' : 'Add any'}</span></div><div class="card list">${rows}${form}</div></div>`;
   }).join('');
   const slotChips = !planned && (r.slots || []).length > 1 ? `<div class="seg">${r.slots.map((x) => `<button class="${slot === x ? 'on' : ''}" data-a="bSlot" data-s="${x}">${SLOT[x]}</button>`).join('')}</div>` : '';
@@ -1104,7 +1256,7 @@ const FAQ = [
   ['I don’t want a recipe to come up again', 'Open it and tap “Not for me”. It’s taken out of your plans straight away. You can bring it back under Me → Food preferences.'],
   ['Why does it say “Had 3× in 2 weeks”?', 'Prep Pal keeps an eye on variety. Recipes you’ve had a lot recently are flagged, and new ones or ones you haven’t had for a while are suggested first. Tap Change if you fancy something different.'],
   ['Can I plan ahead or change another day?', 'Yes. Tap a day along the top of Today to see and change that day’s meals. The Prep tab shows the whole week, and the shopping list covers the next 3 days or the full week.'],
-  ['What are the “Build your own” meals?', 'They’re meals like a granola bowl, a breakfast burrito or a stir-fry, where you choose what goes in. Each one comes pre-filled to fit your calories. Tap things to swap them, use − and + for more or less, or tap “Start from scratch”. “Top me up” fills any gap, favouring protein. You can add your own options, like a favourite granola, and save a combo you like as “my usual”. To try one, tap Change on a meal, or look under Recipes → Build your own.'],
+  ['What are the “Build your own” meals?', 'They’re meals like a granola bowl, a breakfast burrito or a stir-fry, where you choose what goes in. Each one comes pre-filled to fit your calories. Tap things to swap them, use − and + for more or less, or tap “Start from scratch”. “Top me up” fills any gap, favouring protein. To add something that isn’t listed, tap “Add your own” and start typing, like “Nutella”. It suggests foods as you type, shows a usual portion and tells you how much fits in that meal. If it’s not in the built-in list, tap “Search online”. You can also save a combo you like as “my usual”. To try one, tap Change on a meal, or look under Recipes → Build your own.'],
   ['Can I add my own recipes?', 'Yes. Go to Recipes and tap “Add a recipe”. Put in the calories for one portion and Prep Pal sizes it to fit your day like any other.'],
   ['Does it work with no signal?', 'Yes, once it’s been added to your home screen and opened once. Anything you do offline is saved on the phone and syncs when you’re back online.'],
   ['Can other people see my data?', 'No. When you sign in, your plan is stored privately in your own account. Nobody else can see it.'],
@@ -1134,6 +1286,7 @@ function renderSheet() {
   const html = { recipe: sheetRecipe, change: sheetChange, ing: sheetIng, dislikes: sheetDislikes, extra: sheetExtra, newRecipe: sheetNewRecipe, split: sheetSplit, confirmReset: sheetConfirmReset, build: sheetBuild, tour: sheetTour, help: sheetHelp, install: sheetInstall }[sh.type]?.(sh) || '';
   $sheet.innerHTML = `<div class="scrim" data-a="closeSheet"></div><div class="sheet-body" role="dialog" aria-modal="true" data-type="${esc(sh.type + (sh.rid || ''))}"><div class="sh-top"><div class="grab" aria-hidden="true"></div><button class="sh-x" data-a="closeSheet" aria-label="Close">${I.x}</button></div>${html}</div>`;
   $sheet.querySelector('.sheet-body').scrollTop = top;
+  paintOwnNumbers();
   document.body.classList.add('locked');
 }
 
@@ -1209,6 +1362,8 @@ document.addEventListener('click', (e) => {
   fn(el);
 });
 document.addEventListener('input', (e) => {
+  if (e.target.id === 'ownName' && ui.sheet) { ui.sheet.food = null; const s1 = $sheet.querySelector('#ownSugg'); if (s1) s1.innerHTML = suggHTML(ui.sheet); const s2 = $sheet.querySelector('#ownPick'); if (s2 && !ui.sheet.manual) s2.innerHTML = ''; return; }
+  if (e.target.id === 'ownAmt') { paintOwnNumbers(); return; }
   if (e.target.id === 'q') { ui.q = e.target.value; const lib = document.getElementById('lib'); if (lib) lib.innerHTML = libraryList(); }
 });
 document.addEventListener('change', (e) => {

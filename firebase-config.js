@@ -10,7 +10,16 @@
 //   messagingSenderId: "1234567890",
 //   appId: "1:1234567890:web:abc123"
 // };
-export const firebaseConfig = null;
+// Shares the Meal Planner's Firebase project. Prep Pal keeps its data in its own
+// collection (prepPal/{uid}), so the two apps never touch each other's data.
+export const firebaseConfig = {
+  apiKey: "AIzaSyBt3v5ZID9S_FPIQ_wGCu_fY8o696VJg6U",
+  authDomain: "meal-planner-b6ad8.firebaseapp.com",
+  projectId: "meal-planner-b6ad8",
+  storageBucket: "meal-planner-b6ad8.firebasestorage.app",
+  messagingSenderId: "521434486255",
+  appId: "1:521434486255:web:9f98fc2350f3feb55ad21a"
+};
 
 // Firebase library version loaded from Google's CDN (cached for offline use by sw.js)
 export const FIREBASE_VERSION = '10.14.1';

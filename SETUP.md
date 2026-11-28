@@ -31,53 +31,24 @@ You can start using it as soon as step 1 is done. Firebase can come later.
 
 ---
 
-## 3. Optional: turn on syncing with Firebase (about 10 min)
+## 3. Syncing with Firebase (about 3 min)
 
-### 3a. Create the project
-1. Go to **console.firebase.google.com** and sign in with your Google account.
-2. Tap **Create a project** (or **Get started**). Call it `prep-pal`. Switch **Google Analytics** off. Tap **Create project**, then **Continue**.
+Prep Pal uses the **Meal Planner's Firebase project** (`meal-planner-b6ad8`), because the account had reached its project limit. Sign-in and the GitHub address are already set up there. Prep Pal keeps its data in its own `prepPal` collection, apart from the Meal Planner's. The only thing to add is one rule.
 
-### 3b. Turn on sign-in
-1. Open the menu (☰ top left on a phone) → **Build** → **Authentication** → **Get started**.
-2. Under **Sign-in method**, tap **Google** → switch **Enable** on → pick your email as the support email → **Save**.
-3. Tap **Add new provider** → **Email/Password** → switch the first **Enable** on → **Save**. (This is a backup in case Google sign-in misbehaves inside the home-screen app.)
-4. Tap the **Settings** tab (still in Authentication) → **Authorised domains** → **Add domain** → type `willparslow.github.io` → **Add**.
-
-### 3c. Create the database
-1. Menu → **Build** → **Firestore Database** → **Create database**.
-2. Location: **europe-west2 (London)**. Tap **Next**.
-3. Choose **Start in production mode** → **Create**.
-4. When it opens, tap the **Rules** tab. Select everything in the box and delete it, then paste in the rules below and tap **Publish**.
+1. Go to **console.firebase.google.com** and open the **meal-planner** project.
+2. Open the menu (☰), then go to **Build** → **Firestore Database** → **Rules** tab.
+3. Tap at the end of the line `match /databases/{database}/documents {` (near the top), then tap return to start a new line.
+4. Paste this, then tap **Publish**:
 
 ```
-rules_version = '2';
-service cloud.firestore {
-  match /databases/{database}/documents {
-    match /users/{uid} {
+    match /prepPal/{uid} {
       allow read, write: if request.auth != null && request.auth.uid == uid;
     }
-    match /{document=**} {
-      allow read, write: if false;
-    }
-  }
-}
 ```
 
-These rules mean each person can only ever see their own plan.
+Don't delete anything else in there. The rest is the Meal Planner's.
 
-### 3d. Connect the app
-1. Tap the **cog** (next to Project Overview) → **Project settings**.
-2. Scroll to **Your apps** → tap the **</>** (Web) icon.
-3. Nickname: `prep-pal`. Leave **Firebase Hosting** unticked. Tap **Register app**.
-4. Firebase shows a block of code with `const firebaseConfig = { apiKey: … }`. Copy just that block (from `{` to `}`).
-5. **Easiest on a phone:** paste it into your chat with Claude and ask for it to be added. Or edit `firebase-config.js` in the repo yourself (tap the file → pencil icon), replace `null` with the block, and **Commit changes**.
-
-These values are safe to put on a public website. What keeps your data private is the rules from 3c.
-
-### 3e. Sign in
-Open the app again (pull down to refresh, or close and reopen it). It now asks you to sign in. Tap **Continue with Google**.
-
-Anything you'd already set up on that phone carries over the first time you sign in.
+5. Reopen Prep Pal. It asks you to sign in, so tap **Continue with Google**. Anything you'd already set up on that phone carries over.
 
 ---
 

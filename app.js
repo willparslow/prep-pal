@@ -8,7 +8,7 @@ import { RECIPES, SUBS, OFF_PLAN, SNACKS } from './recipes.js';
  *
  *  Everything lives in ONE state object (S). It's saved on this phone
  *  straight away (localStorage). With a Firebase config it also syncs
- *  to users/{uid} in Firestore, so it follows you between devices.
+ *  to prepPal/{uid} in Firestore, so it follows you between devices.
  *  With no config it runs on this phone only.
  * ------------------------------------------------------------------ */
 
@@ -921,7 +921,7 @@ async function firebaseStore() {
     reset: (e) => fa.sendPasswordResetEmail(auth, e),
     signOut: () => fa.signOut(auth),
     open(u, onRemote) {
-      uid = u.uid; ref = fs.doc(db, 'users', uid); ready = false; pending = false;
+      uid = u.uid; ref = fs.doc(db, 'prepPal', uid); ready = false; pending = false;
       unsub?.();
       unsub = fs.onSnapshot(ref, { includeMetadataChanges: true }, (snap) => {
         const fromServer = !snap.metadata.fromCache;
